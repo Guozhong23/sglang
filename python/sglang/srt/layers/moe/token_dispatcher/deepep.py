@@ -725,7 +725,7 @@ class _DeepEPDispatcherImplNormal(_DeepEPDispatcherImplBase):
         self.quant_config = {}
         # NPU AllGather routes with int32 IDs; avoid an int64 round trip.
         # Buffer binding validates this same strategy selection. Other normal
-        # strategies keep their int64 contract, as does the separate LL path.
+        # strategies keep their int64 contract. LL selects its dtype separately.
         self.topk_ids_dtype = (
             torch.int32
             if _is_npu
@@ -897,6 +897,11 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
         self.return_recv_hook = return_recv_hook
         self.device_module = torch.get_device_module()
         self.quant_config = {}
+        # NPU DeepEP LL consumes int32 IDs in both dispatch and combine.
+        # Keep one ID tensor across both stages; CUDA and ZBAL keep int64.
+        self.topk_ids_dtype = (
+            torch.int32 if _is_npu and not _use_zbal else torch.int64
+        )
 
     def _resolve_num_max_dispatch_tokens_per_rank(self, num_tokens: int) -> int:
         capacity_override = get_forward().deepep_num_max_dispatch_tokens_override
@@ -935,7 +940,7 @@ class _DeepEPDispatcherImplLowLatency(_DeepEPDispatcherImplBase):
     ):
         buffer = self._get_buffer()
         topk_weights, topk_ids = topk_output.topk_weights, topk_output.topk_ids
-        topk_ids = topk_ids.to(torch.int64)
+        topk_ids = topk_ids.to(self.topk_ids_dtype)
         expected_m = (
             hidden_states.shape[0] * buffer.group_size * topk_ids.shape[1]
             + self.num_experts
