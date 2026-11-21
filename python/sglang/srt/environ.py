@@ -428,6 +428,7 @@ class Envs:
     SGLANG_DISAGGREGATION_NIXL_BACKEND = EnvStr("UCX")
     SGLANG_DISAGGREGATION_NIXL_BACKEND_PARAMS = EnvStr("{}")
     SGLANG_DISAGG_PREFILL_EARLY_SEND_CACHED_PREFIX = EnvBool(True)
+    SGLANG_ASCEND_PD_KV_WRITERS = EnvStr(None)
     SGLANG_DISAGGREGATION_ALL_CP_RANKS_TRANSFER = EnvBool(False)
     SGLANG_DISAGGREGATION_FORCE_QUERY_PREFILL_DP_RANK = EnvBool(False)
     SGLANG_DISAGGREGATION_SAMPLING_MASK_MAX_TOKENS = EnvInt(0)
@@ -649,6 +650,8 @@ class Envs:
     # Use separate HCCL send/receive buffers for ordinary NPU all-reduce.
     # Process-wide opt-in; supports contiguous FP16/BF16/FP32 base formats.
     SGLANG_NPU_ALLREDUCE_OUTPLACE = EnvBool(False)
+    # Keep BF16/MXFP8 routed expert weights in ND for every WeLM layer.
+    WELM_NPU_MOE_USE_ND = EnvBool(False)
     # BF16/MXFP8 WeLM target prefill, non-consumer EP.
     WELM_NPU_USE_MEGAMOE = EnvBool(False)
     # Fuse shared experts on selected MegaMoE calls, including prefill BCG.
