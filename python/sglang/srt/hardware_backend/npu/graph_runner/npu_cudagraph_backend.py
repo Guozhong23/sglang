@@ -24,6 +24,11 @@ from sglang.srt.constants import GPU_MEMORY_TYPE_CUDA_GRAPH
 from sglang.srt.distributed.device_communicators.pynccl_allocator import (
     set_graph_pool_id,
 )
+from sglang.srt.hardware_backend.npu.op_diagnostics import (
+    OP_DIAGNOSTICS_ENABLED,
+    capture_operator_diagnostics,
+    suppress_operator_diagnostics,
+)
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.model_executor.runner_backend.base_cuda_graph_backend import (
     BaseCudaGraphBackend,
@@ -32,6 +37,7 @@ from sglang.srt.utils import empty_context, get_bool_env_var
 from sglang.srt.utils.torch_memory_saver_adapter import TorchMemorySaverAdapter
 
 if TYPE_CHECKING:
+    from sglang.srt.hardware_backend.npu.op_diagnostics import GraphOperatorTrace
     from sglang.srt.model_executor.forward_batch_info import ForwardBatch
     from sglang.srt.model_executor.runner.base_cuda_graph_runner import (
         BaseCudaGraphRunner,
@@ -49,8 +55,17 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         *,
         enable_memory_saver: bool = False,
     ) -> None:
+        self._enable_torch_compile = getattr(
+            cuda_graph_runner, "enable_torch_compile", False
+        )
+        if OP_DIAGNOSTICS_ENABLED and self._enable_torch_compile:
+            raise ValueError(
+                "NPU operator diagnostics do not support torch.compile; "
+                "disable enable_torch_compile."
+            )
         self._graphs: Dict[Any, Any] = {}
         self._outputs: Dict[Any, Any] = {}
+        self._op_diagnostics: Dict[Any, GraphOperatorTrace] = {}
         self._pool = None
         self._device_module = cuda_graph_runner.device_module
         self._device_id = self._device_module.current_device()
@@ -59,9 +74,6 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         self._memory_saver_adapter: Optional[Any] = TorchMemorySaverAdapter.create(
             enable=enable_memory_saver
             and get_bool_env_var("SGLANG_MEMORY_SAVER_CUDA_GRAPH")
-        )
-        self._enable_torch_compile = getattr(
-            cuda_graph_runner, "enable_torch_compile", False
         )
         # Event of the last replay; the next rebind waits on it so the device is
         # done reading the host-side seq_lens array before we rewrite it.
@@ -89,12 +101,17 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
 
         # Two warmups so kernels are loaded and one-time setup is paid before capture.
         # post_warmup_hook lets the attention backend reset state that warmup mutated.
-        for _ in range(2):
-            self._device_module.synchronize()
-            self._tp_group.barrier()
-            forward_fn()
-            if post_warmup_hook is not None:
-                post_warmup_hook()
+        with (
+            suppress_operator_diagnostics()
+            if OP_DIAGNOSTICS_ENABLED
+            else empty_context()
+        ):
+            for _ in range(2):
+                self._device_module.synchronize()
+                self._tp_group.barrier()
+                forward_fn()
+                if post_warmup_hook is not None:
+                    post_warmup_hook()
 
         graph = torch.npu.NPUGraph()
 
@@ -103,6 +120,11 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         else:
             skip_guard_context = empty_context()
 
+        diagnostics_context = (
+            capture_operator_diagnostics(shape_key)
+            if OP_DIAGNOSTICS_ENABLED
+            else empty_context()
+        )
         graph_ctx: Callable[..., AbstractContextManager]
         if (
             self._memory_saver_adapter is not None
@@ -116,6 +138,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
             graph_ctx = torch.npu.graph
 
         with (
+            diagnostics_context as operator_trace,
             skip_guard_context,
             graph_ctx(
                 graph,
@@ -128,6 +151,10 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
 
         self._graphs[shape_key] = graph
         self._outputs[shape_key] = out
+        if OP_DIAGNOSTICS_ENABLED and operator_trace is not None:
+            self._op_diagnostics[shape_key] = operator_trace
+        else:
+            self._op_diagnostics.pop(shape_key, None)
 
     def can_run(self, forward_batch: ForwardBatch, shape_key: ShapeKey) -> bool:
         return shape_key in self._graphs
@@ -143,6 +170,10 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         **kwargs,
     ) -> Any:
         self._graphs[shape_key].replay()
+        if OP_DIAGNOSTICS_ENABLED:
+            operator_trace = self._op_diagnostics.get(shape_key)
+            if operator_trace is not None:
+                operator_trace.emit()
         return self._outputs[shape_key]
 
     def replay_with_input_update(
@@ -184,9 +215,14 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         fence = self._device_module.Event()
         fence.record()
         self._rebind_fence = fence
+        if OP_DIAGNOSTICS_ENABLED:
+            operator_trace = self._op_diagnostics.get(shape_key)
+            if operator_trace is not None:
+                operator_trace.emit()
         return self._outputs[shape_key]
 
     def cleanup(self) -> None:
         self._graphs.clear()
+        self._op_diagnostics.clear()
         self._outputs.clear()
         self._pool = None

@@ -19,6 +19,10 @@ from sglang.srt.hardware_backend.npu.attention.mla_preprocess import (
     is_fia_nz,
     is_mla_preprocess_enabled,
 )
+from sglang.srt.hardware_backend.npu.op_diagnostics import (
+    OP_DIAGNOSTICS_ENABLED,
+    log_operator,
+)
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
 from sglang.srt.layers.attention.dsa.utils import is_dsa_enable_prefill_cp
 from sglang.srt.layers.radix_attention import AttentionType
@@ -922,6 +926,33 @@ class AscendAttnBackend(AttentionBackend):
                 **common,
             )
             metadata.welm_flash_schedules[schedule_key] = schedule
+        if OP_DIAGNOSTICS_ENABLED:
+            length_keys = (
+                "cu_seqlens_q",
+                "cu_seqlens_kv",
+                "seqused_q",
+                "seqused_kv",
+            )
+            log_operator(
+                "flash_attn",
+                layer_id=layer.layer_id,
+                stage="swa" if is_swa else "full",
+                tensors={name: common[name] for name in length_keys},
+                attributes={
+                    **{
+                        name: value
+                        for name, value in common.items()
+                        if name not in length_keys
+                    },
+                    "query_shape": tuple(query.shape),
+                    "query_dtype": str(query.dtype),
+                    "key_shape": tuple(key.shape),
+                    "value_shape": tuple(value.shape),
+                    "page_size": self.page_size,
+                    "softmax_scale": layer.scaling,
+                    "mirror_prefill": mirror_prefill,
+                },
+            )
         output, _ = self._welm_flash_attn(
             query,
             key,

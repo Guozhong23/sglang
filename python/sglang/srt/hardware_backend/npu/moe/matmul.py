@@ -1,7 +1,13 @@
+import os
 from abc import ABC, abstractmethod
 from typing import Tuple
 
 import torch
+
+from sglang.srt.hardware_backend.npu.op_diagnostics import (
+    OP_DIAGNOSTICS_ENABLED,
+    log_operator,
+)
 
 
 class BaseMatmul(ABC):
@@ -38,9 +44,26 @@ class GroupedMatmul(BaseMatmul):
             raise AttributeError(
                 f"Weight attribute '{weight_prefix}_weight' not found in layer"
             )
+        op_weight = weight if transposed else weight.transpose(1, 2)
+        if OP_DIAGNOSTICS_ENABLED:
+            log_operator(
+                "npu_grouped_matmul",
+                layer_id=getattr(layer, "layer_id", None),
+                stage=weight_prefix,
+                tensors={"group_list": expert_tokens},
+                attributes={
+                    "group_list_type": group_list_type,
+                    "input_shape": tuple(hidden_states.shape),
+                    "input_dtype": str(hidden_states.dtype),
+                    "weight_shape": tuple(op_weight.shape),
+                    "weight_dtype": str(op_weight.dtype),
+                    "output_dtype": str(output_dtype),
+                    "DEEP_USE_MODE": os.getenv("DEEP_USE_MODE", "default"),
+                },
+            )
         return torch.ops.npu.npu_grouped_matmul(
             x=[hidden_states],
-            weight=[weight] if transposed else [weight.transpose(1, 2)],
+            weight=[op_weight],
             **scale_args,
             split_item=2,
             group_list_type=group_list_type,
@@ -81,9 +104,28 @@ class GroupedMatmulSwigluQuant(BaseMatmul):
         # keeps the COUNT form the dispatcher produces (group_list_type=1). The
         # asymmetry is intentional.
         group_list = expert_tokens.cumsum(0) if group_list_type == 1 else expert_tokens
+        op_weight = weight if transposed else weight.transpose(1, 2)
+        if OP_DIAGNOSTICS_ENABLED:
+            log_operator(
+                "npu_grouped_matmul_swiglu_quant_v2",
+                layer_id=getattr(layer, "layer_id", None),
+                stage=weight_prefix,
+                tensors={"group_list": group_list},
+                attributes={
+                    # The fused op takes cumulative boundaries implicitly.
+                    "group_list_type": 0,
+                    "source_group_list_type": group_list_type,
+                    "input_shape": tuple(hidden_states.shape),
+                    "input_dtype": str(hidden_states.dtype),
+                    "weight_shape": tuple(op_weight.shape),
+                    "weight_dtype": str(op_weight.dtype),
+                    "output_dtype": str(scale_args.get("quant_dtype")),
+                    "DEEP_USE_MODE": os.getenv("DEEP_USE_MODE", "default"),
+                },
+            )
         return torch.ops.npu.npu_grouped_matmul_swiglu_quant_v2(
             x=hidden_states,
-            weight=[weight] if transposed else [weight.transpose(1, 2)],
+            weight=[op_weight],
             group_list=group_list,
             **scale_args,
         )

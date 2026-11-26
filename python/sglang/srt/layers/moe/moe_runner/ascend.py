@@ -16,6 +16,7 @@ from sglang.srt.hardware_backend.npu.moe.activation import (
     NPUSwigluQuant,
     NPUSwigluStepAndMul,
 )
+from sglang.srt.hardware_backend.npu.op_diagnostics import OP_DIAGNOSTICS_ENABLED
 from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
     NPUMXFP8MoEMethod,
     NPUW4A8Int8MoEMethod,
@@ -144,6 +145,8 @@ class AscendRunnerCore(MoeRunnerCore):
         original_dtype = torch.float16 if x.dtype == torch.float16 else torch.bfloat16
         expert_tokens = runner_input.expert_tokens
         group_list_type = runner_input.group_list_type
+        if OP_DIAGNOSTICS_ENABLED:
+            quant_info.layer_id = self.config.layer_id
 
         w13_kernel = self.config.layer.w13_kernel
 
@@ -213,6 +216,7 @@ class AscendQuantInfo(MoeQuantInfo):
     w2_weight_bias: Optional[torch.Tensor] = None
     w13_scale_bias: Optional[torch.Tensor] = None
     w2_scale_bias: Optional[torch.Tensor] = None
+    layer_id: Optional[int] = None
 
 
 # ---------------------------------------------------------------------------
