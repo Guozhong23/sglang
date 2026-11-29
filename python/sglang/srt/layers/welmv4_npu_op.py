@@ -300,11 +300,15 @@ def welmv4_fused_rms_norm_false_false_npu(
     eps: float,
     output_dtype: torch.dtype,
     num_vector_cores: int,
+    *,
+    residual_output_dtype: Optional[torch.dtype] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """NPU-only False+False path with the required FP32 pre-norm residual."""
+    """FP32 residual accumulation; final norm may request a BF16 pre-norm output."""
     rows = hidden_states.shape[0]
     output = torch.empty_like(hidden_states, dtype=output_dtype)
-    out_residual = torch.empty_like(residual)
+    out_residual = torch.empty_like(
+        residual, dtype=residual_output_dtype or residual.dtype
+    )
 
     if rows < _WELMV4_RMS_NORM_TWO_ROW_MIN:
         num_programs = min(rows, num_vector_cores)
@@ -2507,15 +2511,16 @@ def welmv4_oe_hash_prefill_4way_npu(
     vocab_size: int,
     oe_vocab_sizes: Sequence[int],
     block_t: int = 512,
+    output_dtype: torch.dtype = torch.int32,
 ) -> torch.Tensor:
-    """Return int32 hashed ids with layout [4, num_tokens] for prefill."""
+    """Return [4, num_tokens] IDs; dtype selection does not change hash arithmetic."""
     oe_v0, oe_v1, oe_v2, oe_v3 = _validate_welmv4_oe_vocab_sizes(
         oe_vocab_sizes
     )
     num_tokens = input_ids.numel()
     output = torch.empty(
         (_WELMV4_OE_BRANCHES, num_tokens),
-        dtype=torch.int32,
+        dtype=output_dtype,
         device=input_ids.device,
     )
     if num_tokens == 0:
@@ -2556,8 +2561,9 @@ def welmv4_oe_hash_decode_4way_npu(
     vocab_size: int,
     oe_vocab_sizes: Sequence[int],
     block_b: int = 128,
+    output_dtype: torch.dtype = torch.int32,
 ) -> torch.Tensor:
-    """Return int32 hashed ids with layout [4, batch_size] for decode."""
+    """Return [4, batch_size] IDs; dtype selection does not change hash arithmetic."""
     oe_v0, oe_v1, oe_v2, oe_v3 = _validate_welmv4_oe_vocab_sizes(
         oe_vocab_sizes
     )
@@ -2569,7 +2575,7 @@ def welmv4_oe_hash_decode_4way_npu(
         raise ValueError("decode metadata must contain at least batch_size entries")
     output = torch.empty(
         (_WELMV4_OE_BRANCHES, batch_size),
-        dtype=torch.int32,
+        dtype=output_dtype,
         device=input_ids.device,
     )
     if batch_size == 0:

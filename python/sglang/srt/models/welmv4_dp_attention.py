@@ -34,6 +34,7 @@ from sglang.srt.layers.dp_attention import (
     welm_reconstruct_attn_scattered_residual_rows,
 )
 from sglang.srt.layers.welmv4_op import mmq_style_norm_after_attn
+from sglang.srt.utils import is_npu
 
 if TYPE_CHECKING:
     from sglang.srt.distributed import GroupCoordinator
@@ -43,6 +44,8 @@ if TYPE_CHECKING:
         WelmDpMoeRowLayout,
         WelmDpRowView,
     )
+
+_is_npu = is_npu()
 
 
 class WelmRunnerRole(Enum):
@@ -844,6 +847,14 @@ class WelmDpAttentionExecutor:
                     dp_rank=0 if local_row_view else plan.outer_target_dp_rank,
                     attn_tp_rank=plan.attn_tp_rank,
                     attn_tp_size=plan.attn_tp_size,
+                    prepare_masks=not (
+                        _is_npu
+                        and transport is WelmMoeTransport.DEEPEP_LOW_LATENCY_SCATTERED
+                        and (
+                            forward_batch.forward_mode.is_decode()
+                            or forward_batch.forward_mode.is_target_verify()
+                        )
+                    ),
                 )
             else:
                 welm_dp_prepare_full_transport_scratch(row_view, hidden_states)
@@ -1470,6 +1481,13 @@ class WelmDpAttentionExecutor:
 
         plan = self.runner_plan
         transport = batch_plan.moe_transport
+        mask_moe_output = not (
+            _is_npu
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        )
         layer.final_mlp_experts_output = None
         layer.final_mlp_shared_output = None
 
@@ -1548,7 +1566,7 @@ class WelmDpAttentionExecutor:
             if use_megamoe:
                 if megamoe_num_valid_rows < state.hidden_states.shape[0]:
                     state.hidden_states[megamoe_num_valid_rows:].zero_()
-            else:
+            elif mask_moe_output:
                 state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
             if layer.is_final_layer:
                 # A mirror-disabled ordinary prefill ends while still in the
@@ -1618,7 +1636,8 @@ class WelmDpAttentionExecutor:
             use_welm_decode_like_stream_policy=use_local_ep,
         )
         full_hidden = self._store_final_components(layer, mlp_output)
-        full_hidden.masked_fill_(invalid_mask[:, None], 0)
+        if mask_moe_output:
+            full_hidden.masked_fill_(invalid_mask[:, None], 0)
         local_hidden_slot = welm_dp_local_slot_slice(
             full_hidden,
             active_view,
@@ -1661,24 +1680,32 @@ class WelmDpAttentionExecutor:
         plan = self.runner_plan
         if state.hidden_layout is not WelmDpLayout.EP_SCATTERED:
             raise RuntimeError("WeLMv4 DeepEP LL requires scattered hidden rows")
-        valid_mask = welm_dp_attn_scattered_valid_mask(
-            active_view,
-            dp_rank=(
-                0
-                if getattr(forward_batch, "welm_ll_real_rows", None) is not None
-                else plan.outer_target_dp_rank
-            ),
-            attn_tp_rank=plan.attn_tp_rank,
-            attn_tp_size=plan.attn_tp_size,
-            local_rows=state.hidden_states.shape[0],
-            device=state.hidden_states.device,
+        mask_moe_output = not (
+            _is_npu
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
         )
-        invalid_mask = welm_dp_attn_scattered_invalid_mask(active_view)
+        valid_mask = invalid_mask = None
+        if mask_moe_output:
+            valid_mask = welm_dp_attn_scattered_valid_mask(
+                active_view,
+                dp_rank=(
+                    0
+                    if getattr(forward_batch, "welm_ll_real_rows", None) is not None
+                    else plan.outer_target_dp_rank
+                ),
+                attn_tp_rank=plan.attn_tp_rank,
+                attn_tp_size=plan.attn_tp_size,
+                local_rows=state.hidden_states.shape[0],
+                device=state.hidden_states.device,
+            )
+            invalid_mask = welm_dp_attn_scattered_invalid_mask(active_view)
         assert state.residual is not None
 
         # AUTO already resolves this group-wide non-extend round to LL.
-        # Retain legal, distinct dummy TopK IDs. MTE can leave their weights
-        # untouched because the merged MoE output is masked below.
+        # Decode/verify retain legal routes without clearing padded outputs.
         mlp_output = layer.mlp(
             state.hidden_states,
             None,
@@ -1691,10 +1718,10 @@ class WelmDpAttentionExecutor:
             invalid_row_mask=invalid_mask,
             invalid_topk_id=None,
             allow_inplace_expert_shared_merge=True,
-            padded_output_is_masked=True,
         )
         state.hidden_states = self._store_final_components(layer, mlp_output)
-        state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
+        if mask_moe_output:
+            state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
 
         if layer.is_final_layer:
             # Restore this DP shard for logits and physical NextN MTP. Keep

@@ -111,6 +111,10 @@ class ForwardMetadata:
     # pre-translated full->SWA write target for SWAKVPool.set_kv_buffer
     swa_out_cache_loc: Optional[torch.Tensor] = None
 
+    # One INT64 Full write-slot view per decode/verify step, shared by layers.
+    # Graph captures retain this storage; replay refreshes its contents.
+    full_out_cache_loc_int64: Optional[torch.Tensor] = None
+
     # seq len inputs
     extend_seq_lens_cpu_int: Optional[torch.Tensor] = None
     seq_lens_cpu_int: Optional[torch.Tensor] = None
@@ -1552,6 +1556,21 @@ class AscendAttnBackend(AttentionBackend):
         """Capture ordinary decode metadata from fixed registry input buffers."""
         metadata = self.forward_metadata
         seq_lens = forward_batch.seq_lens
+        if self._use_fused_welm_decode_metadata():
+            from .welm_decode_metadata import prepare_welm_decode_metadata
+
+            prepare_welm_decode_metadata(
+                req_to_token=self.req_to_token,
+                req_ids=forward_batch.req_pool_indices,
+                seq_lens=seq_lens,
+                write_locs=forward_batch.out_cache_loc,
+                swa_map=(self.full_to_swa_index_mapping if self.is_hybrid_swa else None),
+                metadata=metadata,
+                page_size=self.page_size,
+            )
+            return
+        # This copy is captured, not a Python cache populated only at warmup.
+        metadata.full_out_cache_loc_int64.copy_(forward_batch.out_cache_loc)
         valid_rows = seq_lens > 0
         self._prepare_welm_graph_page_tables_device(
             metadata,
@@ -1576,9 +1595,28 @@ class AscendAttnBackend(AttentionBackend):
         metadata.welm_flash_seqused_q.copy_(valid_rows)
         metadata.welm_flash_seqused_kv.copy_(torch.where(valid_rows, seq_lens, 0))
 
+    def _use_fused_welm_decode_metadata(self) -> bool:
+        return (
+            self.use_welm_flash_attn
+            and self.is_hybrid_swa == self.use_sliding_window_kv_pool
+        )
+
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
         self.forward_metadata = ForwardMetadata()
+        if (
+            self.is_welm_v4
+            and forward_batch.out_cache_loc is not None
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        ):
+            # Eager forwards have no persistent graph input to refresh. Share
+            # this one conversion across Full layers for the current forward.
+            self.forward_metadata.full_out_cache_loc_int64 = (
+                forward_batch.out_cache_loc.to(torch.int64)
+            )
         # Ordinary WeLM prefill already has authoritative CPU lengths. Avoid
         # a device scalar as a Python slice bound and an extend-lens D2H: both
         # would drain pending forward-stream work under scheduler overlap.
@@ -1759,6 +1797,10 @@ class AscendAttnBackend(AttentionBackend):
         self.graph_mode = False
 
     def init_cuda_graph_state(self, max_bs: int, max_num_tokens: int):
+        if self.is_welm_v4:
+            self.full_out_cache_loc_int64_buf = torch.empty(
+                max_num_tokens, dtype=torch.int64, device=self.device
+            )
         total_context_len = self.max_context_len + self.page_size - 1
         if self.speculative_num_draft_tokens is not None:
             total_context_len += self.speculative_num_draft_tokens
@@ -1833,6 +1875,12 @@ class AscendAttnBackend(AttentionBackend):
         metadata = ForwardMetadata(
             welm_decode_metadata_in_graph=welm_decode_metadata_in_graph
         )
+        if self.is_welm_v4 and out_cache_loc is not None and (
+            forward_mode.is_decode_or_idle() or forward_mode.is_target_verify()
+        ):
+            metadata.full_out_cache_loc_int64 = self.full_out_cache_loc_int64_buf[
+                : out_cache_loc.numel()
+            ]
         metadata.block_tables = self.graph_metadata["block_tables"][:bs, :]
         if self.is_hybrid_swa:
             metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs, :]
@@ -1954,6 +2002,47 @@ class AscendAttnBackend(AttentionBackend):
         Public entry: :py:meth:`init_forward_metadata_out_graph`.
         """
         metadata = self.graph_metadata[bs]
+
+        # Verify retains the existing out-of-graph refresh boundary. The kernel
+        # reads pre-verify L and writes L+D to an independent attention buffer;
+        # it never changes positions, the speculative mask, or OE's input L.
+        if (
+            forward_mode.is_target_verify()
+            and not _is_dflash_verify(spec_info)
+            and out_cache_loc is not None
+            and self._use_fused_welm_decode_metadata()
+        ):
+            from .welm_decode_metadata import prepare_welm_decode_metadata
+
+            width = int(self.speculative_num_draft_tokens)
+            prepare_welm_decode_metadata(
+                req_to_token=self.req_to_token,
+                req_ids=req_pool_indices[:bs],
+                seq_lens=seq_lens[:bs],
+                write_locs=out_cache_loc,
+                swa_map=(self.full_to_swa_index_mapping if self.is_hybrid_swa else None),
+                metadata=metadata,
+                page_size=self.page_size,
+                query_width=width,
+                length_delta=width,
+                attention_lens=metadata.seq_lens,
+            )
+            if metadata.full_sink_prefill_cu_q_lens is not None:
+                cu_q_lens = metadata.full_sink_prefill_cu_q_lens
+                cu_q_lens.zero_()
+                torch.cumsum(
+                    metadata.welm_flash_seqused_q,
+                    dim=0,
+                    out=cu_q_lens[1 : bs + 1],
+                )
+            self.forward_metadata = metadata
+            self.graph_mode = True
+            return
+
+        if metadata.full_out_cache_loc_int64 is not None and out_cache_loc is not None:
+            n = out_cache_loc.numel()
+            metadata.full_out_cache_loc_int64[:n].copy_(out_cache_loc)
+            metadata.full_out_cache_loc_int64[n:].zero_()
 
         # Keep a copy of the pre-normalized lengths. TARGET_VERIFY below adds
         # D to the live KV lengths, so this mask must be formed first. Capture

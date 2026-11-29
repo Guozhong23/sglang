@@ -1192,8 +1192,9 @@ def welm_dp_prepare_attn_scattered_transport_scratch(
     dp_rank: int,
     attn_tp_rank: int,
     attn_tp_size: int,
+    prepare_masks: bool = True,
 ) -> None:
-    """Prepare and refresh NORMAL-AG scattered masks before the layer loop."""
+    """Prepare scattered idle buffers and, when consumed, row masks."""
 
     full_slot_rows = int(row_view.local_slot_rows)
     if attn_tp_size < 1 or full_slot_rows % int(attn_tp_size) != 0:
@@ -1202,6 +1203,10 @@ def welm_dp_prepare_attn_scattered_transport_scratch(
             f"slot={full_slot_rows}, attn_tp={attn_tp_size}"
         )
     shard_rows = full_slot_rows // int(attn_tp_size)
+    if not prepare_masks:
+        if int(row_view.local_real_rows) == 0:
+            _welm_prepare_idle_buffers(row_view, like, rows=shard_rows)
+        return
     device = like.device
     counts = row_view.real_rows_gpu
     if counts.device != device:

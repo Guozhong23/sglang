@@ -144,7 +144,7 @@ _is_npu = is_npu()
 # Cache only compiled programs, never per-forward Q/K/V or mirror activations.
 _WELMV4_FUSED_QKV_PROGRAMS: Dict[Tuple[Any, int, int, int, bool, bool], Any] = {}
 _WELMV4_FUSED_QKV_MX_PROGRAMS: Dict[Tuple[Any, int, int, int, bool, bool], Any] = {}
-_WELMV4_FUSED_QKV_DECODE_PROGRAMS: Dict[Tuple[Any, int, int, bool, int, int], Any] = {}
+_WELMV4_FUSED_QKV_DECODE_PROGRAMS: Dict[Tuple[Any, ...], Any] = {}
 
 # Keep in sync with PAIR_M in fused_qkv_proj_norm_rope_cache. Aligning each
 # rank's packed segment prevents a bulk-RoPE AIV tile from crossing ranks.
@@ -218,10 +218,20 @@ def _get_welm_fused_qkv_decode_program(
     has_mirror: bool,
     num_slots: int,
     max_pos: int,
+    *,
+    mirror_input_strides: Optional[Tuple[Tuple[int, int], Tuple[int, int]]] = None,
 ) -> Any:
     # M is the physical input size (B*D for Verify), not the live request count.
     # Programs share geometry across layers; weights and activations stay inputs.
-    key = (device, attn_tp_size, num_tokens, has_mirror, num_slots, max_pos)
+    key = (
+        device,
+        attn_tp_size,
+        num_tokens,
+        has_mirror,
+        num_slots,
+        max_pos,
+        mirror_input_strides,
+    )
     program = _WELMV4_FUSED_QKV_DECODE_PROGRAMS.get(key)
     if program is None:
         if torch.npu.is_current_stream_capturing():
@@ -241,6 +251,13 @@ def _get_welm_fused_qkv_decode_program(
             has_mirror=has_mirror,
             static_m=num_tokens,
             max_blocks=int(info.cube_core_num),
+            mirror_consumer=mirror_input_strides is not None,
+            mirror_k_stride=(
+                None if mirror_input_strides is None else mirror_input_strides[0]
+            ),
+            mirror_v_stride=(
+                None if mirror_input_strides is None else mirror_input_strides[1]
+            ),
         )
         _WELMV4_FUSED_QKV_DECODE_PROGRAMS[key] = program
     return program
@@ -1128,9 +1145,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             "mapping": NpuCompileRegion(
                 name + ".mapping", map_topk_npu, external_scope=True
             ),
-            "mask": NpuCompileRegion(
-                name + ".mask", self._mask_npu_padded_topk, external_scope=True
-            ),
         }
         if self.shared_expert is not None:
             regions["shared"] = NpuCompileRegion(
@@ -1298,7 +1312,6 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         invalid_row_mask: Optional[torch.Tensor] = None,
         invalid_topk_id: Optional[int] = None,
         allow_inplace_expert_shared_merge: bool = False,
-        padded_output_is_masked: bool = False,
         resolved_moe_tp_group=None,
         resolved_moe_ep_group=None,
     ) -> torch.Tensor:
@@ -1421,25 +1434,17 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         if valid_row_mask is not None:
             # A scalar cannot describe holes between fixed DP graph slots.
             num_token_non_padded = None
-        # Decode and Spec-V2 target verify keep the legacy FULL replicated
-        # token layout when the WeLMv4 DeepEP scattered path is disabled.  The
-        # generic gathered-buffer metadata above is TP-localized, so applying
-        # it to these FULL rows would incorrectly mask real requests after the
-        # first local shard.  Leave padding unmasked in this layout. Ordinary
-        # scattered prefill keeps the localized count; the explicitly NORMAL
-        # NextN DRAFT_EXTEND_V2 path restores its full-layout real count before
-        # entering this block, so it can still mask only the padded suffix.
-        is_full_deepep_decode_like = (
+        # Decode/verify route all physical rows. Keep the shared ForwardBatch
+        # count intact: other consumers still use it for their own row domains.
+        skip_moe_padding_mask = (
             _is_npu
-            and moe_a2a_backend.is_deepep()
             and forward_batch is not None
             and (
                 forward_batch.forward_mode.is_decode()
                 or forward_batch.forward_mode.is_target_verify()
             )
-            and not forward_batch.welmv4_npu_deepep_scattered
         )
-        if is_full_deepep_decode_like:
+        if skip_moe_padding_mask:
             num_token_non_padded = None
         if (
             _is_npu
@@ -1572,6 +1577,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                     )
             if (
                 _is_npu
+                and not skip_moe_padding_mask
                 and not use_welm_prefill_megamoe
                 and (num_token_non_padded is not None or valid_row_mask is not None)
             ):
@@ -1583,7 +1589,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 # NPU DeepEP normal AllGather consumes -1 as an inactive route. The
                 # legacy low-latency kernels do not unless their optional negative-ID
                 # mode is enabled, so keep the router's valid, distinct expert IDs
-                # there. Only MTE with caller-side output masking may keep weights.
+                # there. Remaining scattered LL phases still mask their merged
+                # output in the caller and may retain weights on MTE.
                 preserve_padded_ids = (
                     moe_a2a_backend.is_deepep()
                     and self._resolve_deepep_mode_for_topk(is_prefill_batch)
@@ -1592,21 +1599,16 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
                 skip_padding_weight_mask = False
                 if (
                     preserve_padded_ids
-                    and padded_output_is_masked
+                    and use_welm_decode_like_stream_policy
+                    and allow_inplace_expert_shared_merge
                     and valid_row_mask is not None
                     and invalid_row_mask is not None
                     and invalid_topk_id is None
                 ):
-                    # These scattered LL callers mask the merged MoE output. MTE
-                    # applies weights only to the source token's combine result.
+                    # MTE applies weights only to the source token's combine result.
                     skip_padding_weight_mask = DeepEPBuffer.is_npu_low_latency_mte()
                 if not skip_padding_weight_mask:
-                    mask_topk = (
-                        full_moe["mask"]
-                        if full_moe is not None
-                        else self._mask_npu_padded_topk
-                    )
-                    topk_output = mask_topk(
+                    topk_output = self._mask_npu_padded_topk(
                         topk_output,
                         num_token_non_padded,
                         preserve_padded_ids=preserve_padded_ids,
@@ -2207,6 +2209,13 @@ class Qwen2MoeAttention(nn.Module):
             and not is_nextn
             and self.kv_mirror_layer_idx not in self.kv_mirror_layers
         )
+        self.use_npu_decode_verify_fused_mirror_qkv = (
+            _is_npu
+            and os.environ.get("SGLANG_NPU_WELMV4_FUSED_QKV", "0") == "1"
+            and attn_tp_size in (1, 2, 4)
+            and not is_nextn
+            and self.kv_mirror_layer_idx in self.kv_mirror_layers
+        )
         self._npu_flash_region = None
         self._npu_gate_oproj_region = None
 
@@ -2480,6 +2489,11 @@ class Qwen2MoeAttention(nn.Module):
         # A TP1 physical slot contains both KV heads, never two token slots.
         k_cache = k_cache.view(-1, self.kv_size)
         v_cache = v_cache.view(-1, self.kv_size)
+        full_write_locs = forward_batch.out_cache_loc
+        if mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            cached_full_locs = backend.forward_metadata.full_out_cache_loc_int64
+            if cached_full_locs is not None:
+                full_write_locs = cached_full_locs
         slot_mapping = (
             (
                 forward_batch.welm_prefill_swa_write_locs
@@ -2490,7 +2504,7 @@ class Qwen2MoeAttention(nn.Module):
             else (
                 backend.forward_metadata.swa_out_cache_loc
                 if backend._is_swa_layer(self.attn)
-                else forward_batch.out_cache_loc
+                else full_write_locs
             )
         )
 
@@ -2554,6 +2568,127 @@ class Qwen2MoeAttention(nn.Module):
             mirror_v if has_mirror else None,
         )
 
+    def _try_npu_fused_mirror_qkv(
+        self,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        forward_batch: ForwardBatch,
+        mirror_k: torch.Tensor,
+        mirror_v: torch.Tensor,
+    ):
+        """Q-only projection plus consumer K norm/RoPE and physical KV writes."""
+        num_tokens = hidden_states.shape[0]
+        if (
+            not self.use_npu_decode_verify_fused_mirror_qkv
+            or forward_batch.forward_mode
+            not in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
+            or forward_batch.welm_prefill_graph is not None
+            or num_tokens == 0
+            or not isinstance(self.qkv_proj.quant_method, UnquantizedLinearMethod)
+            or self.hidden_size != 2048
+            or self.head_dim != 256
+            or self.qk_rope_head_dim != 64
+            or self.q_norm is not None
+            or self.k_norm is None
+            or not isinstance(self.rotary_emb, WelmV4InplaceRotaryEmbedding)
+            or not self.rotary_emb.is_neox_style
+            or not hasattr(self, "qkv_proj_weight")
+            or self.qkv_proj_bias is not None
+        ):
+            return None
+        tp = self.fused_qkv_attn_tp_size
+        q_width = (24 // tp) * 256
+        kv_width = max(1, 2 // tp) * 256
+        weight = self.qkv_proj_weight.data
+        gamma = self.k_norm.weight.data.view(1, 256)
+        cos_sin_cache = self.rotary_emb.cos_sin_cache
+        tensors = (
+            (hidden_states, (num_tokens, 2048), torch.bfloat16),
+            (weight, (q_width, 2048), torch.bfloat16),
+            (gamma, (1, 256), torch.bfloat16),
+            (cos_sin_cache, (cos_sin_cache.shape[0], 64), torch.float32),
+        )
+        if (self.q_size, self.kv_size) != (q_width, kv_width) or any(
+            tuple(t.shape) != shape
+            or t.dtype != dtype
+            or t.device != hidden_states.device
+            or not t.is_contiguous()
+            or torch_npu.get_npu_format(t) != 2
+            for t, shape, dtype in tensors
+        ):
+            return None
+        # Source fusion produces packed rows; the unfused source produces
+        # split views. Specialize their actual row strides without copies.
+        if any(
+            tuple(t.shape) != (num_tokens, kv_width)
+            or t.dtype != torch.bfloat16
+            or t.device != hidden_states.device
+            or t.stride(-1) != 1
+            or t.stride(0) < kv_width
+            or torch_npu.get_npu_format(t) != 2
+            for t in (mirror_k, mirror_v)
+        ):
+            return None
+        backend = get_attn_backend()
+        k_cache, v_cache = backend.token_to_kv_pool.get_kv_buffer(self.attn.layer_id)
+        if k_cache.shape != v_cache.shape or any(
+            t.dtype != torch.bfloat16
+            or t.device != hidden_states.device
+            or not t.is_contiguous()
+            or tuple(t.shape[-2:]) != (self.num_kv_heads, self.head_dim)
+            or torch_npu.get_npu_format(t) not in (0, 2, 30)
+            for t in (k_cache, v_cache)
+        ):
+            return None
+        k_cache = k_cache.view(-1, kv_width)
+        v_cache = v_cache.view(-1, kv_width)
+        if backend._is_swa_layer(self.attn):
+            slot_mapping = backend.forward_metadata.swa_out_cache_loc
+        else:
+            slot_mapping = backend.forward_metadata.full_out_cache_loc_int64
+            if slot_mapping is None:
+                slot_mapping = forward_batch.out_cache_loc
+        if any(
+            t is None
+            or t.shape != (num_tokens,)
+            or t.device != hidden_states.device
+            or t.dtype not in (torch.int32, torch.int64)
+            or not t.is_contiguous()
+            for t in (positions, slot_mapping)
+        ):
+            return None
+        program = _get_welm_fused_qkv_decode_program(
+            hidden_states.device,
+            tp,
+            num_tokens,
+            False,
+            k_cache.shape[0],
+            cos_sin_cache.shape[0],
+            mirror_input_strides=(tuple(mirror_k.stride()), tuple(mirror_v.stride())),
+        )
+        if program is None:
+            return None
+        q = hidden_states.new_empty((num_tokens, q_width))
+        k = hidden_states.new_empty((num_tokens, kv_width))
+        v = hidden_states.new_empty((num_tokens, kv_width))
+        program(
+            hidden_states,
+            weight,
+            gamma,
+            positions.to(torch.int64),
+            cos_sin_cache,
+            slot_mapping.to(torch.int64),
+            q,
+            k,
+            v,
+            mirror_k,
+            mirror_v,
+            k_cache,
+            v_cache,
+            float(self.k_norm.eps),
+        )
+        return q, k, v, None, None
+
     def _try_npu_fused_qkv_mxfp8(
         self,
         positions: torch.Tensor,
@@ -2615,6 +2750,11 @@ class Qwen2MoeAttention(nn.Module):
         k_cache = k_cache.view(-1, self.head_dim)
         v_cache = v_cache.view(-1, self.head_dim)
         graph = forward_batch.welm_prefill_graph
+        full_write_locs = forward_batch.out_cache_loc
+        if mode in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY):
+            cached_full_locs = backend.forward_metadata.full_out_cache_loc_int64
+            if cached_full_locs is not None:
+                full_write_locs = cached_full_locs
         slots = (
             (
                 forward_batch.welm_prefill_swa_write_locs
@@ -2625,7 +2765,7 @@ class Qwen2MoeAttention(nn.Module):
             else (
                 backend.forward_metadata.swa_out_cache_loc
                 if backend._is_swa_layer(self.attn)
-                else forward_batch.out_cache_loc
+                else full_write_locs
             )
         )
         program = _get_welm_fused_qkv_mx_program(
@@ -3591,7 +3731,18 @@ class Qwen2MoeAttention(nn.Module):
                     k, v = KVMirrorManager.get_kv_activation(
                         mirror_layer_number, clear=self.need_clear_kv_cache
                     )
-                if hasattr(self, "kv_mirror_query_proj"):
+                if (
+                    self.use_npu_decode_verify_fused_mirror_qkv
+                    and forward_batch.forward_mode
+                    in (ForwardMode.DECODE, ForwardMode.TARGET_VERIFY)
+                    and k is not None
+                ):
+                    fused_qkv = self._try_npu_fused_mirror_qkv(
+                        positions, hidden_states, forward_batch, k, v
+                    )
+                if fused_qkv is not None:
+                    q, k, v, _, _ = fused_qkv
+                elif hasattr(self, "kv_mirror_query_proj"):
                     q, _ = self.kv_mirror_query_proj(hidden_states)
                 elif getattr(self, "_kv_mirror_mxfp8_query_projection", False):
                     q, _ = self.qkv_proj(hidden_states)
@@ -4146,6 +4297,13 @@ class Qwen2MoeDecoderLayer(nn.Module):
             raise RuntimeError("WeLM decode RS/AG requires DeepEP LOW_LATENCY")
         if forward_batch.can_run_tbo:
             raise RuntimeError("WeLM decode RS/AG does not support TBO")
+        # Layout publication must not depend on whether padding masks exist.
+        forward_batch.welmv4_npu_deepep_scattered = True
+        if _is_npu and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        ):
+            return
         full_count = getattr(forward_batch, "welm_ll_real_rows", None)
         count = (
             full_count if full_count is not None else forward_batch.num_token_non_padded
@@ -4177,9 +4335,6 @@ class Qwen2MoeDecoderLayer(nn.Module):
             forward_batch.welm_decode_tp_valid_mask,
             out=forward_batch.welm_decode_tp_invalid_mask,
         )
-        # The non-DP MLP and model publication already understand this layout.
-        # DP execution owns separate row metadata and never sets this flag.
-        forward_batch.welmv4_npu_deepep_scattered = True
 
     def _npu_prefill_deepep_prepare_attention(
         self,
@@ -4871,7 +5026,14 @@ class Qwen2MoeDecoderLayer(nn.Module):
             and megamoe.meets_prefill_threshold(hidden_states.shape[0] * tp_size)
         )
         valid_mask = invalid_mask = None
-        if use_npu_decode_deepep_scattered:
+        mask_moe_output = use_npu_decode_deepep_scattered and not (
+            _is_npu
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+        )
+        if mask_moe_output:
             valid_mask = forward_batch.welm_decode_tp_valid_mask
             invalid_mask = forward_batch.welm_decode_tp_invalid_mask
             if (
@@ -4895,7 +5057,6 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 valid_row_mask=valid_mask,
                 invalid_row_mask=invalid_mask,
                 allow_inplace_expert_shared_merge=use_npu_decode_deepep_scattered,
-                padded_output_is_masked=use_npu_decode_deepep_scattered,
                 use_welm_prefill_megamoe=(
                     use_megamoe_prefill and megamoe.can_run(hidden_states.shape[0])
                 ),
@@ -4916,7 +5077,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
         else:
             hidden_states = mlp_output
 
-        if use_npu_decode_deepep_scattered:
+        if mask_moe_output:
             hidden_states.masked_fill_(invalid_mask[:, None], 0)
 
         if self.is_final_layer:
@@ -5136,8 +5297,8 @@ class Qwen2MoeModel(nn.Module):
         for layer_id in self.layers_to_capture:
             setattr(self.layers[layer_id], "_is_layer_to_capture", True)
 
-    def _compute_oe_hashed_ids(self, input_ids, forward_batch):
-        """Prepare request-dependent OE IDs without embedding/communication."""
+    def _prepare_oe_hash_inputs(self, input_ids, forward_batch):
+        """Share request/history boundaries between hash-only and fused lookup."""
         ngram_embedding_info = forward_batch.ngram_embedding_info
         if ngram_embedding_info is None:
             raise RuntimeError(
@@ -5212,13 +5373,9 @@ class Qwen2MoeModel(nn.Module):
                 forward_batch.req_pool_indices.shape[0],
                 history_num_tokens // verify_width,
             )
-            req_lens = torch.full(
-                (real_req_count,),
-                verify_width,
-                dtype=torch.int32,
-                device=input_ids.device,
-            )
-            column_starts = forward_batch.seq_lens[:real_req_count].to(torch.int32)
+            # Keep the original L. The fused lookup consumes the fixed width
+            # directly, without allocating a req_lens tensor or casting L.
+            column_starts = forward_batch.seq_lens[:real_req_count]
         elif forward_batch.forward_mode.is_decode():
             real_req_count = min(
                 history_num_tokens,
@@ -5239,6 +5396,26 @@ class Qwen2MoeModel(nn.Module):
                 # NextN inputs are shifted by one target row for both prompt
                 # draft-extend and DRAFT_EXTEND_V2.
                 column_starts = column_starts + 1
+        return (
+            oe_input_ids, req_lens, column_starts,
+            real_req_count, is_frozen_mtp_decode,
+        )
+
+    def _compute_oe_hashed_ids(self, input_ids, forward_batch):
+        """Prepare request-dependent OE IDs without embedding/communication."""
+        prepared = self._prepare_oe_hash_inputs(input_ids, forward_batch)
+        if prepared is None:
+            return None
+        (oe_input_ids, req_lens, column_starts,
+         real_req_count, is_frozen_mtp_decode) = prepared
+        history_num_tokens = oe_input_ids.numel()
+        ngram_embedding_info = forward_batch.ngram_embedding_info
+        if forward_batch.forward_mode.is_target_verify():
+            req_lens = torch.full(
+                (real_req_count,), int(forward_batch.spec_info.draft_token_num),
+                dtype=torch.int32, device=input_ids.device,
+            )
+            column_starts = column_starts.to(torch.int32)
         use_npu_fused_hash = (
             _is_npu
             and tuple(self.oe_grams) == (2, 2, 3, 3)
@@ -5248,6 +5425,15 @@ class Qwen2MoeModel(nn.Module):
                 or forward_batch.forward_mode.is_target_verify()
                 or forward_batch.extend_start_loc is not None
             )
+        )
+        hash_output_dtype = (
+            torch.int64
+            if _is_npu
+            and (
+                forward_batch.forward_mode.is_decode()
+                or forward_batch.forward_mode.is_target_verify()
+            )
+            else torch.int32
         )
         npu_hashed_ids = None
         if is_frozen_mtp_decode and use_npu_fused_hash:
@@ -5284,6 +5470,7 @@ class Qwen2MoeModel(nn.Module):
                     column_starts,
                     vocab_size=self.vocab_size,
                     oe_vocab_sizes=self.oe_vocab_sizes,
+                    output_dtype=hash_output_dtype,
                 )
             else:
                 extend_seq_lens_cpu = forward_batch.extend_seq_lens_cpu
@@ -5316,6 +5503,7 @@ class Qwen2MoeModel(nn.Module):
                     max_req_len=max_req_len,
                     vocab_size=self.vocab_size,
                     oe_vocab_sizes=self.oe_vocab_sizes,
+                    output_dtype=hash_output_dtype,
                 )
         else:
             req_lens_long = req_lens.to(dtype=torch.long)
@@ -5383,35 +5571,69 @@ class Qwen2MoeModel(nn.Module):
             oe_up_proj_module = self.oe_gate_up_proj
 
         prepared_ids = forward_batch.welm_prefill_oe_ids
-        hashed_ids = (
-            prepared_ids
-            if prepared_ids is not None
-            else self._compute_oe_hashed_ids(input_ids, forward_batch)
-        )
-        if hashed_ids is None:
-            return base_hidden_states
-        history_num_tokens = hashed_ids.shape[1]
         num_tokens = input_ids.numel()
+        fuse_step = _is_npu and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        emb_ngram_concat = None
+        if (
+            fuse_step
+            and prepared_ids is None
+            and not getattr(self, "is_nextn_model", False)
+            and tuple(self.oe_grams) == (2, 2, 3, 3)
+            and len(self.oe_vocab_sizes) == 4
+        ):
+            from sglang.srt.layers.welmv4_step_ops import welm_oe_hash_lookup
 
-        emb_ngram = []
-        for i, vs in enumerate(self.oe_vocab_sizes):
-            input_ids_ngram_hashed_tmp = hashed_ids[i]
-            emb_ngram_tmp = (
-                oe_embed_modules[i].forward_local(input_ids_ngram_hashed_tmp)
-                if _is_npu
-                else oe_embed_modules[i](input_ids_ngram_hashed_tmp)
+            prepared = self._prepare_oe_hash_inputs(input_ids, forward_batch)
+            if prepared is None:
+                return base_hidden_states
+            oe_input_ids, _, columns, request_count, _ = prepared
+            history_num_tokens = oe_input_ids.numel()
+            verify = forward_batch.forward_mode.is_target_verify()
+            width = int(forward_batch.spec_info.draft_token_num) if verify else 1
+            offsets = forward_batch.extend_start_loc if verify else None
+            emb_ngram_concat = welm_oe_hash_lookup(
+                oe_input_ids,
+                forward_batch.ngram_embedding_info.token_table,
+                forward_batch.req_pool_indices[:request_count],
+                columns, oe_embed_modules,
+                vocab_size=self.vocab_size, oe_vocab_sizes=self.oe_vocab_sizes,
+                width=width,
+                token_offsets=None if offsets is None else offsets[:request_count],
             )
-            emb_ngram.append(emb_ngram_tmp)
-        if _is_npu:
-            # Four native local lookups + native concat + one OE all-reduce.
-            # Base embedding communication remains unchanged in this phase.
-            emb_ngram_concat = oe_embed_modules[0].concat_and_reduce_local_outputs(
-                emb_ngram, dim=-1
+        if emb_ngram_concat is None:
+            hashed_ids = (
+                prepared_ids
+                if prepared_ids is not None
+                else self._compute_oe_hashed_ids(input_ids, forward_batch)
             )
-        else:
-            emb_ngram_concat = torch.cat(emb_ngram, dim=-1)
+            if hashed_ids is None:
+                return base_hidden_states
+            history_num_tokens = hashed_ids.shape[1]
+            if fuse_step:
+                from sglang.srt.layers.welmv4_step_ops import welm_oe_lookup
+
+                emb_ngram_concat = welm_oe_lookup(hashed_ids, oe_embed_modules)
+        if emb_ngram_concat is None:
+            emb_ngram = []
+            for i, vs in enumerate(self.oe_vocab_sizes):
+                input_ids_ngram_hashed_tmp = hashed_ids[i]
+                emb_ngram_tmp = (
+                    oe_embed_modules[i].forward_local(input_ids_ngram_hashed_tmp)
+                    if _is_npu
+                    else oe_embed_modules[i](input_ids_ngram_hashed_tmp)
+                )
+                emb_ngram.append(emb_ngram_tmp)
+            if _is_npu:
+                emb_ngram_concat = oe_embed_modules[0].concat_and_reduce_local_outputs(
+                    emb_ngram, dim=-1
+                )
+            else:
+                emb_ngram_concat = torch.cat(emb_ngram, dim=-1)
         emb_new, _ = oe_up_proj_module(emb_ngram_concat)
-        hidden_states = (base_hidden_states[:history_num_tokens] + emb_new) / 2.0
+        hidden_states = (base_hidden_states[:history_num_tokens] + emb_new) * 0.5
         if history_num_tokens < num_tokens:
             hidden_states = torch.cat(
                 (hidden_states, base_hidden_states[history_num_tokens:]), dim=0
@@ -5467,7 +5689,7 @@ class Qwen2MoeModel(nn.Module):
             use_welm_decode_rs_ag(
                 getattr(self, "welm_decode_rs_ag_enabled", False), forward_batch
             )
-            and forward_batch.welm_decode_tp_valid_mask is not None
+            and forward_batch.welmv4_npu_deepep_scattered
         )
         if forward_batch.welmv4_npu_deepep_full_mirror and not decode_scattered:
             mirror_num_real_rows = forward_batch.kv_mirror_num_real_rows
@@ -5706,14 +5928,25 @@ class Qwen2MoeModel(nn.Module):
                             eps=self.norm.eps,
                         )
                     else:
-                        hidden_states = hidden_states.float() + residual.float()
-                        pre_norm_hidden_states = hidden_states.to(self.norm.weight.dtype)
-                        hidden_states = F.rms_norm(
-                            pre_norm_hidden_states,
-                            self.norm.weight.shape,
-                            self.norm.weight,
-                            eps=self.norm.eps,
-                        )
+                        fused_norm = None
+                        if _is_npu and (
+                            forward_batch.forward_mode.is_decode()
+                            or forward_batch.forward_mode.is_target_verify()
+                        ):
+                            from sglang.srt.layers.welmv4_step_ops import welm_final_norm
+
+                            fused_norm = welm_final_norm(self.norm, hidden_states, residual)
+                        if fused_norm is not None:
+                            hidden_states, pre_norm_hidden_states = fused_norm
+                        else:
+                            hidden_states = hidden_states.float() + residual.float()
+                            pre_norm_hidden_states = hidden_states.to(self.norm.weight.dtype)
+                            hidden_states = F.rms_norm(
+                                pre_norm_hidden_states,
+                                self.norm.weight.shape,
+                                self.norm.weight,
+                                eps=self.norm.eps,
+                            )
 
         if (
             len(aux_hidden_states) == 0

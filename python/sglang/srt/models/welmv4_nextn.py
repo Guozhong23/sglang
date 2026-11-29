@@ -118,6 +118,9 @@ class WeLMV4ModelNextN(nn.Module):
             layer.bind_finalized_runner_plan(runner_plan)
         self.runner_parallel_plan = runner_plan
 
+    def _prepare_oe_hash_inputs(self, input_ids, forward_batch):
+        return Qwen2MoeModel._prepare_oe_hash_inputs(self, input_ids, forward_batch)
+
     def _compute_oe_hashed_ids(self, input_ids, forward_batch):
         return Qwen2MoeModel._compute_oe_hashed_ids(self, input_ids, forward_batch)
 

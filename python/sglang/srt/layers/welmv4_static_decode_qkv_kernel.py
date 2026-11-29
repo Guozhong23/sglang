@@ -12,7 +12,9 @@ Migrated from the standalone CANNBotDSL 0.8.0 / 950DT candidate
 ``welmv4_fused_qkv_tp1.py``. Attention TP=1/2/4 uses already sharded weights;
 this kernel performs no collective. Plain layers project Q/K/V, mirror source
 layers also produce raw mirror K/V, and Q-only programs leave K/V and caches
-untouched. Framework admission and cache binding belong to the caller.
+untouched. Mirror-consumer programs project only Q; their spare AIV1 lanes
+normalize/rotate external raw K and scatter K/V while AIV0 handles Q RoPE.
+Framework admission and cache binding belong to the caller.
 
 The 16-row tile and NK L0B layout follow the standalone candidate. Any
 positive M is specialized, including B*D Verify inputs and a partial last
@@ -90,16 +92,19 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
         q_heads: int,
         kv_heads: int,
         q_only: bool,
+        mirror_consumer: bool = False,
     ):
         self.has_mirror = has_mirror
         self.fixed_m = fixed_m
         self.tile_m = min(fixed_m, MAX_TILE_M)
         self.m_tiles = (fixed_m + self.tile_m - 1) // self.tile_m
         self.q_heads = q_heads
+        self.kv_heads = kv_heads
         self.unit_v = q_heads + kv_heads
         self.unit_mk = q_heads + 2 * kv_heads
         self.unit_mv = q_heads + 3 * kv_heads
         self.q_only = q_only
+        self.mirror_consumer = mirror_consumer
 
     @jit
     def _rope_q(self, in_ch, out_ch, cs_ch, cur_rows):
@@ -209,31 +214,74 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                 # bf16 round-trip before the RMSNorm input: the production
                 # path materializes qkv as bf16 in GM and the norm kernel
                 # reads it back (bf16 -> fp32 accumulate).
-                x0 = vload(in_ch, base)
+                if const_expr(self.mirror_consumer):
+                    # Raw mirror activations already crossed the source
+                    # projection's BF16 boundary. Unpack straight to registers;
+                    # do not materialize an intermediate FP32 UB tensor.
+                    x0 = vcast(
+                        vload_unpack(in_ch, base, unpack_mode=UnpackMode.B16_TO_B32),
+                        F32, mask=full,
+                    )
+                else:
+                    x0 = vload(in_ch, base)
                 x0 = vcast(
                     vcast(x0, BF16, mask=full, rounding=RoundingMode.RN),
                     F32,
                     mask=full,
                 )
-                x1 = vload(in_ch, base + VL)
+                if const_expr(self.mirror_consumer):
+                    x1 = vcast(
+                        vload_unpack(
+                            in_ch, base + VL, unpack_mode=UnpackMode.B16_TO_B32
+                        ),
+                        F32, mask=full,
+                    )
+                else:
+                    x1 = vload(in_ch, base + VL)
                 x1 = vcast(
                     vcast(x1, BF16, mask=full, rounding=RoundingMode.RN),
                     F32,
                     mask=full,
                 )
-                x2 = vload(in_ch, base + 2 * VL)
+                if const_expr(self.mirror_consumer):
+                    x2 = vcast(
+                        vload_unpack(
+                            in_ch, base + 2 * VL, unpack_mode=UnpackMode.B16_TO_B32
+                        ),
+                        F32, mask=full,
+                    )
+                else:
+                    x2 = vload(in_ch, base + 2 * VL)
                 x2 = vcast(
                     vcast(x2, BF16, mask=full, rounding=RoundingMode.RN),
                     F32,
                     mask=full,
                 )
-                x3 = vload(in_ch, base + NOPE_DIM)
+                if const_expr(self.mirror_consumer):
+                    x3 = vcast(
+                        vload_unpack(
+                            in_ch, base + NOPE_DIM,
+                            unpack_mode=UnpackMode.B16_TO_B32,
+                        ),
+                        F32, mask=full,
+                    )
+                else:
+                    x3 = vload(in_ch, base + NOPE_DIM)
                 x3 = vcast(
                     vcast(x3, BF16, mask=full, rounding=RoundingMode.RN),
                     F32,
                     mask=full,
                 )
-                x3n = vload(in_ch, base + NOPE_DIM + HALF_ROPE_DIM)
+                if const_expr(self.mirror_consumer):
+                    x3n = vcast(
+                        vload_unpack(
+                            in_ch, base + NOPE_DIM + HALF_ROPE_DIM,
+                            unpack_mode=UnpackMode.B16_TO_B32,
+                        ),
+                        F32, mask=full,
+                    )
+                else:
+                    x3n = vload(in_ch, base + NOPE_DIM + HALF_ROPE_DIM)
                 x3n = vcast(
                     vcast(x3n, BF16, mask=full, rounding=RoundingMode.RN),
                     F32,
@@ -389,6 +437,24 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
         gamma_ch = RingBuffer(
             MemLoc.UB, BF16, make_layout((1, HEAD_DIM + HALF_ROPE_DIM)), depth=1
         )
+        if const_expr(self.mirror_consumer):
+            # These buffers are AIV-local. Do not reuse the FIXPIPE destination:
+            # its producer/consumer handshake belongs exclusively to AIV0.
+            # The K RoPE +224 unpack uses 64 BF16 lanes; its upper 32 lanes
+            # cross the last row and are masked out. Keep explicit UB slack,
+            # just as cv_ub does, while copying only cur_tokens rows from GM.
+            mirror_raw_ch = RingBuffer(
+                MemLoc.UB, BF16, make_layout((pair_m + 1, HEAD_DIM)), depth=1
+            )
+            mirror_out_ch = RingBuffer(
+                MemLoc.UB, BF16, make_layout((pair_m, HEAD_DIM)), depth=1
+            )
+            mirror_cs_ch = RingBuffer(
+                MemLoc.UB, F32, make_layout((pair_m + 1, ROPE_DIM)), depth=1
+            )
+            mirror_gamma_ch = RingBuffer(
+                MemLoc.UB, BF16, make_layout((1, HEAD_DIM + HALF_ROPE_DIM)), depth=1
+            )
 
         for item in range(block_idx, m_tiles * n_units, block_num):
             # Keep full tiles on the original static extent. Verify can end
@@ -529,6 +595,67 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                                         out_r,
                                     )
 
+            if const_expr(self.mirror_consumer):
+                # Q FIXPIPE/RoPE only uses AIV0. One AIV1 per KV head performs
+                # the independent consumer epilogue in this same launch; K/V
+                # never participate in MMAD. u repeats once per M tile.
+                if sub == 1:
+                    if u < self.kv_heads:
+                        gamma_w = mirror_gamma_ch.next_write()
+                        mem_copy(
+                            tile_slice(gamma_w, (1, HEAD_DIM), (0, 0)),
+                            tile_slice(gm_gamma, (1, HEAD_DIM), (0, 0)),
+                        )
+                        cs_w = mirror_cs_ch.next_write()
+                        for r in range(cur_tokens):
+                            pos = gm_positions[row0 + r]
+                            mem_copy(
+                                tile_slice(cs_w, (1, ROPE_DIM), (r, 0)),
+                                tile_slice(gm_cos_sin, (1, ROPE_DIM), (pos, 0)),
+                            )
+                        raw_w = mirror_raw_ch.next_write()
+                        mem_copy(
+                            raw_w[:cur_tokens, None],
+                            tile_slice(gm_mk, (pair_m, HEAD_DIM), (pair, u)),
+                        )
+                        out_w = mirror_out_ch.next_write()
+                        self._norm_rope_k(
+                            mirror_raw_ch.next_read(),
+                            out_w,
+                            mirror_cs_ch.next_read(),
+                            mirror_gamma_ch.next_read(),
+                            cur_tokens,
+                            AVG,
+                            epsilon,
+                        )
+                        out_r = mirror_out_ch.next_read()[:cur_tokens, None]
+                        mem_copy(
+                            tile_slice(gm_k, (pair_m, HEAD_DIM), (pair, u)), out_r
+                        )
+                        for r in range(cur_tokens):
+                            slot = gm_slot[row0 + r]
+                            if slot > 0:
+                                mem_copy(
+                                    tile_slice(gm_k_cache, (1, HEAD_DIM), (slot, u)),
+                                    tile_slice(out_r, (1, HEAD_DIM), (r, 0)),
+                                )
+                        raw_w = mirror_raw_ch.next_write()
+                        mem_copy(
+                            raw_w[:cur_tokens, None],
+                            tile_slice(gm_mv, (pair_m, HEAD_DIM), (pair, u)),
+                        )
+                        raw_r = mirror_raw_ch.next_read()[:cur_tokens, None]
+                        mem_copy(
+                            tile_slice(gm_v, (pair_m, HEAD_DIM), (pair, u)), raw_r
+                        )
+                        for r in range(cur_tokens):
+                            slot = gm_slot[row0 + r]
+                            if slot > 0:
+                                mem_copy(
+                                    tile_slice(gm_v_cache, (1, HEAD_DIM), (slot, u)),
+                                    tile_slice(raw_r, (1, HEAD_DIM), (r, 0)),
+                                )
+
 
 class _FusedQkv:
     def __init__(
@@ -539,6 +666,7 @@ class _FusedQkv:
         q_heads: int,
         kv_heads: int,
         q_only: bool,
+        mirror_consumer: bool = False,
     ):
         self.has_mirror = has_mirror
         self.max_blocks = max_blocks
@@ -547,6 +675,7 @@ class _FusedQkv:
         self.q_heads = q_heads
         self.kv_heads = kv_heads
         self.q_only = q_only
+        self.mirror_consumer = mirror_consumer
 
     @host
     def run(
@@ -570,7 +699,12 @@ class _FusedQkv:
         if blocks > self.max_blocks:
             blocks = self.max_blocks
         op = FusedQkvProjNormRopeCacheTP1Kernel(
-            self.fixed_m, self.has_mirror, self.q_heads, self.kv_heads, self.q_only
+            self.fixed_m,
+            self.has_mirror,
+            self.q_heads,
+            self.kv_heads,
+            self.q_only,
+            self.mirror_consumer,
         )
         op[blocks](
             hidden,
@@ -599,6 +733,9 @@ def compile_qkv(
     static_m: int,
     max_blocks: int,
     q_only: bool = False,
+    mirror_consumer: bool = False,
+    mirror_k_stride: tuple[int, int] | None = None,
+    mirror_v_stride: tuple[int, int] | None = None,
 ):
     """Compile one static-M, NK-layout rank-local BF16 Decode/Verify program.
 
@@ -611,7 +748,8 @@ def compile_qkv(
     supplies the verified launch core budget as max_blocks; this module does
     not query the device or substitute a default budget.
 
-    All tensors are contiguous and on the same device. The returned callable
+    All tensors are on the same device. Except for the explicitly strided
+    mirror-consumer raw K/V inputs, tensors are contiguous. The returned callable
     takes these 14 arguments in order and mutates outputs/caches in place:
       hidden [M,2048], weight [N,2048], gamma [1,256] all BF16;
       positions [M] int64, cos_sin [max_pos,64] FP32 (cos||sin);
@@ -626,6 +764,11 @@ def compile_qkv(
     must not alias. The caller must bind the real physical cache, translate
     Full/SWA slots. The native pool's dummy slot 0 and -1 both skip writes.
     Q-only programs do not postprocess or store external K/V.
+
+    With mirror_consumer=True, weight is [QW,2048], mirror_k/v are read-only
+    raw BF16 projection inputs [M,KVW], and q/k/v and caches are written.
+    The raw inputs may have source-projection row strides; their last stride
+    must be one. This mode is distinct from q_only and has_mirror (producer).
     """
     if type(num_slots) is not int or num_slots < 1:
         raise ValueError("num_slots must be a positive integer")
@@ -635,6 +778,8 @@ def compile_qkv(
         raise ValueError(f"tp_size must be one of {TP_SIZE_CHOICES}, got {tp_size!r}")
     if q_only and has_mirror:
         raise ValueError("q_only and has_mirror are mutually exclusive")
+    if mirror_consumer and (q_only or has_mirror):
+        raise ValueError("mirror_consumer cannot be a mirror producer or q_only")
     if type(static_m) is not int or static_m < 1:
         raise ValueError(f"static_m must be a positive integer, got {static_m}")
     if type(max_blocks) is not int or max_blocks < 1:
@@ -643,12 +788,39 @@ def compile_qkv(
     q_heads = GLOBAL_Q_HEADS // tp_size
     kv_heads = max(1, GLOBAL_KV_HEADS // tp_size)
     q_width, kv_width = q_heads * HEAD_DIM, kv_heads * HEAD_DIM
+    if mirror_consumer:
+        mirror_k_stride = mirror_k_stride or (kv_width, 1)
+        mirror_v_stride = mirror_v_stride or (kv_width, 1)
+        for stride in (mirror_k_stride, mirror_v_stride):
+            if len(stride) != 2 or stride[1] != 1 or stride[0] < kv_width:
+                raise ValueError("mirror K/V require non-overlapping row-major strides")
+    elif mirror_k_stride is not None or mirror_v_stride is not None:
+        raise ValueError("mirror input strides require mirror_consumer")
     op = _FusedQkv(
-        m, bool(has_mirror), max_blocks, q_heads, kv_heads, bool(q_only)
+        m,
+        bool(has_mirror),
+        max_blocks,
+        q_heads,
+        kv_heads,
+        bool(q_only),
+        bool(mirror_consumer),
     )
-    n = q_width + (0 if q_only else (4 if has_mirror else 2)) * kv_width
+    n = q_width + (
+        0 if q_only or mirror_consumer else (4 if has_mirror else 2)
+    ) * kv_width
     kv_rows = 1 if q_only else m
-    mirror_rows = m if has_mirror else 1
+    mirror_rows = m if has_mirror or mirror_consumer else 1
+    mirror_specs = (
+        (
+            TensorSpec((m, kv_width), BF16, stride=mirror_k_stride),
+            TensorSpec((m, kv_width), BF16, stride=mirror_v_stride),
+        )
+        if mirror_consumer
+        else (
+            TensorSpec((mirror_rows, kv_width), BF16),
+            TensorSpec((mirror_rows, kv_width), BF16),
+        )
+    )
     specs = (
         TensorSpec((m, HIDDEN), BF16),
         TensorSpec((n, HIDDEN), BF16),
@@ -659,8 +831,7 @@ def compile_qkv(
         TensorSpec((m, q_width), BF16),
         TensorSpec((kv_rows, kv_width), BF16),
         TensorSpec((kv_rows, kv_width), BF16),
-        TensorSpec((mirror_rows, kv_width), BF16),
-        TensorSpec((mirror_rows, kv_width), BF16),
+        *mirror_specs,
         TensorSpec((num_slots, kv_width), BF16),
         TensorSpec((num_slots, kv_width), BF16),
         F32,
