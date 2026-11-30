@@ -169,6 +169,9 @@ def _get_welm_prefill_ag_qkv_slices(
     return list(zip(boundaries, boundaries[1:]))
 
 
+# Temporary CANNBotDSL boundaries: keep AOT/cache handling and launches out of
+# Dynamo until the DSL/TorchNPU host runtime supports tracing these calls.
+@torch.compiler.disable
 def _get_welm_fused_qkv_program(
     device: Any,
     qkv_width: int,
@@ -212,6 +215,7 @@ def _get_welm_fused_qkv_program(
     return program
 
 
+@torch.compiler.disable
 def _get_welm_fused_qkv_decode_program(
     device: Any,
     attn_tp_size: int,
@@ -264,6 +268,7 @@ def _get_welm_fused_qkv_decode_program(
     return program
 
 
+@torch.compiler.disable
 def _get_welm_fused_qkv_mx_program(
     device: Any,
     qkv_width: int,
@@ -305,6 +310,12 @@ def _get_welm_fused_qkv_mx_program(
             )
         _WELMV4_FUSED_QKV_MX_PROGRAMS[key] = program
     return program
+
+
+@torch.compiler.disable
+def _run_welm_fused_qkv_program(program: Any, *args: Any) -> None:
+    # The DSL launcher resolves NPU device/stream contexts in Python.
+    program(*args)
 
 
 @torch.compiler.disable
@@ -2609,7 +2620,7 @@ class Qwen2MoeAttention(nn.Module):
             v_cache,
             float(self.k_norm.eps),
         )
-        program(*args)
+        _run_welm_fused_qkv_program(program, *args)
         return (
             q,
             k,
@@ -2721,7 +2732,8 @@ class Qwen2MoeAttention(nn.Module):
         q = hidden_states.new_empty((num_tokens, q_width))
         k = hidden_states.new_empty((num_tokens, kv_width))
         v = hidden_states.new_empty((num_tokens, kv_width))
-        program(
+        _run_welm_fused_qkv_program(
+            program,
             hidden_states,
             weight,
             gamma,
@@ -2845,7 +2857,8 @@ class Qwen2MoeAttention(nn.Module):
                 hidden_states, all_gather_group, graph_workspace=graph_workspace
             )
         )
-        program(
+        _run_welm_fused_qkv_program(
+            program,
             quantized_x.view(torch.int8),
             x_scale.view(torch.int8),
             weight,
