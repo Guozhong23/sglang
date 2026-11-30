@@ -5149,9 +5149,8 @@ class Qwen2MoeModel(nn.Module):
                     f"{num_nextn_predict_layers} NextN/MTP)."
                 )
         # Keep the potentially very large base/OE tables in mapped pinned host
-        # memory when explicitly requested. CUDA uses UVA; Ascend registers a
-        # page-aligned ACL host allocation and presents its dev_ptr as an NPU
-        # tensor after a one-time F.embedding compatibility probe.
+        # memory when explicitly requested. CUDA uses UVA; Ascend maps
+        # PyTorch-managed pinned host storage and exposes an NPU tensor alias.
         self.use_host_embeddings = (
             (_is_cuda or _is_npu)
             and get_global_server_args().enable_over_encoding

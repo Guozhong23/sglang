@@ -6,10 +6,10 @@ import torch
 
 
 def _oe_lookup_shards(modules, device):
-    import torch_npu
-
     from sglang.srt.layers.vocab_parallel_embedding import UnquantizedEmbeddingMethod
 
+    # Unquantized embedding creation/loading preserves dense row-major layout.
+    # Host-mapped views need no Torch-NPU storage-format query.
     if not (
         len(modules) == 4
         and all(
@@ -19,7 +19,6 @@ def _oe_lookup_shards(modules, device):
             and m.weight.shape[1] == 512
             and m.weight.is_contiguous()
             and m.weight.device == device
-            and torch_npu.get_npu_format(m.weight) in (0, 2)
             for m in modules
         )
     ):

@@ -5225,9 +5225,8 @@ class ServerArgs:
                 elif is_npu():
                     logger.warning(
                         "--enable-over-encoding places WeLMv4 base/OE embedding "
-                        "shards in ACL-registered pinned host memory. Startup will "
-                        "probe external NPU storage with F.embedding and fail "
-                        "explicitly if this CANN/TorchNPU stack is incompatible."
+                        "shards in PyTorch-managed pinned host memory, mapped "
+                        "through ACL for direct NPU reads."
                     )
                 else:
                     raise ValueError(
