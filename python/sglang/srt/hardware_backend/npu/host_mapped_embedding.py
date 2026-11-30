@@ -17,11 +17,9 @@ from __future__ import annotations
 import logging
 import math
 import mmap
-import threading
 from typing import Any, Sequence
 
 import torch
-import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
@@ -31,8 +29,6 @@ _HOST_PAGE_SIZE = mmap.PAGESIZE
 # ACL_HOST_REG_MAPPED (0x2) for host_register_v2.
 _ACL_HOST_REGISTER_MAPPED = 0
 
-_PROBE_LOCK = threading.Lock()
-_PROBED_CONFIGS: set[tuple[int, torch.dtype]] = set()
 # A failed synchronization/unregister must not return still-mapped memory to
 # the pinned allocator for reuse. Retain it until process exit in that case.
 _UNRELEASED_HOST_TENSORS: list[torch.Tensor] = []
@@ -247,9 +243,18 @@ def _allocate_without_probe(
                     # successfully created by this allocation.
                     dev_base_ptr = _get_device_pointer(acl_module.rt, registration_ptr)
                     if not dev_base_ptr:
-                        _check_acl(ret, "acl.rt.host_register")
+                        reason = (
+                            f"ACL error code {int(ret)}"
+                            if int(ret)
+                            else "a null device pointer"
+                        )
                         raise RuntimeError(
-                            "acl.rt.host_register returned a null device pointer"
+                            f"acl.rt.host_register failed: {reason}; "
+                            f"device=npu:{device_id}, shape={shape}, dtype={dtype}, "
+                            f"host_base_ptr={host_base_ptr:#x}, "
+                            f"storage_bytes={allocated_bytes}, "
+                            f"registration_ptr={registration_ptr:#x}, "
+                            f"registered_bytes={registered_bytes}"
                         )
                 else:
                     owns_registration = True
@@ -285,87 +290,13 @@ def _allocate_without_probe(
             raise
 
 
-def _probe_host_mapped_embedding(dtype: torch.dtype, device_id: int) -> None:
-    allocation = None
-    probe_error = None
-    try:
-        allocation = _allocate_without_probe((8, 16), dtype, device_id)
-        # SGLang sets PyTorch's default device to the worker device during
-        # model initialization.  Keep the oracle explicitly on CPU instead of
-        # relying on the process-wide default device.
-        reference = torch.arange(
-            8 * 16, dtype=torch.float32, device="cpu"
-        ).reshape(8, 16)
-        reference = (reference / 127.0).to(dtype=dtype)
-        allocation.cpu_view.copy_(reference)
-
-        ids_cpu = torch.tensor([0, 3, 7, 3], dtype=torch.long, device="cpu")
-        ids_npu = ids_cpu.to(device=torch.device("npu", device_id))
-        actual = F.embedding(ids_npu, allocation.npu_view)
-        _synchronize_npu(device_id)
-        expected = F.embedding(ids_cpu, reference)
-        torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
-
-        if allocation.npu_view.data_ptr() != allocation.dev_ptr:
-            raise RuntimeError(
-                "the external NPU tensor does not retain the ACL mapped device pointer"
-            )
-        if allocation.cpu_view.data_ptr() != allocation.host_ptr:
-            raise RuntimeError(
-                "the CPU tensor does not retain the pinned host pointer"
-            )
-    except Exception as exc:
-        probe_error = exc
-    finally:
-        if allocation is not None:
-            try:
-                allocation.close(synchronize=True)
-            except Exception as exc:
-                if probe_error is None:
-                    probe_error = exc
-                else:
-                    logger.exception(
-                        "Failed to release the temporary NPU host-backed "
-                        "embedding probe allocation"
-                    )
-
-    if probe_error is not None:
-        raise RuntimeError(
-            "NPU host-backed WeLMv4 embedding probe failed. The active "
-            "CANN/PyTorch/TorchNPU stack could not use an acl.rt.host_register "
-            "address as an F.embedding weight; no silent HBM fallback was made."
-        ) from probe_error
-
-
-def ensure_host_mapped_embedding_supported(
-    dtype: torch.dtype,
-    device_id: int,
-) -> None:
-    """Run the external-storage embedding probe once per device and dtype."""
-
-    key = (int(device_id), dtype)
-    if key in _PROBED_CONFIGS:
-        return
-    with _PROBE_LOCK:
-        if key in _PROBED_CONFIGS:
-            return
-        _probe_host_mapped_embedding(dtype, int(device_id))
-        _PROBED_CONFIGS.add(key)
-        logger.info(
-            "Validated NPU host-backed embedding storage on npu:%d with dtype=%s",
-            int(device_id),
-            dtype,
-        )
-
-
 def allocate_host_mapped_npu_tensor(
     shape: Sequence[int],
     dtype: torch.dtype,
     device_id: int,
 ) -> HostMappedNPUAllocation:
-    """Allocate a probed host-backed NPU tensor and its CPU loading alias."""
+    """Allocate a host-backed NPU tensor and its pinned CPU loading alias."""
 
-    ensure_host_mapped_embedding_supported(dtype, int(device_id))
     allocation = _allocate_without_probe(shape, dtype, int(device_id))
     logger.info(
         "Allocated PyTorch-pinned NPU host-backed embedding: device=npu:%d shape=%s "
