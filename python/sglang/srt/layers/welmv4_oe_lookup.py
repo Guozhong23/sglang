@@ -19,8 +19,13 @@ def _welm_oe_lookup_kernel(
     ROWS: tl.constexpr, REQUESTS: tl.constexpr, CONTEXT: tl.constexpr,
     WIDTH: tl.constexpr, VOCAB: tl.constexpr, OE_VOCABS: tl.constexpr,
     SHARDS: tl.constexpr, FUSE_HASH: tl.constexpr, HAS_OFFSETS: tl.constexpr,
-    BLOCK_R: tl.constexpr,
+    HOST_MAPPED: tl.constexpr, BLOCK_R: tl.constexpr,
 ):
+    if HOST_MAPPED:
+        weight0 = weight0.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        weight1 = weight1.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        weight2 = weight2.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
+        weight3 = weight3.to(tl.int64).to(tl.pointer_type(tl.bfloat16))
     row_tiles: tl.constexpr = triton.cdiv(ROWS, BLOCK_R)
     tasks: tl.constexpr = 4 * row_tiles
     # Balanced contiguous ranges keep every launched core busy even when the
@@ -109,14 +114,23 @@ def _launch_lookup(
         # gather addresses/masks in UB. Small BS keeps one row per branch/task.
         block_rows = min(8, triton.next_power_of_2(max(1, triton.cdiv(4 * rows, cores))))
     tasks = 4 * triton.cdiv(rows, block_rows)
+    # WeLM creates all four OE tables with the same host-offload setting.
+    host_mapped = getattr(tables[0], "_host_mapped_npu_allocation", None) is not None
+    if host_mapped:
+        # Tensor arguments trigger aclrtPointerGetAttributes, which CANN forbids
+        # for host-mapped device addresses. Pass the owned mappings as integers.
+        table_args = [table._host_mapped_npu_allocation.dev_ptr for table in tables]
+    else:
+        table_args = tables
     _welm_oe_lookup_kernel[(min(tasks, cores),)](
         ids, tokens, history, requests, columns, token_offsets,
-        *tables, output,
+        *table_args, output,
         ROWS=rows, REQUESTS=0 if requests is None else requests.numel(),
         CONTEXT=0 if history is None else history.shape[1], WIDTH=width,
         VOCAB=int(vocab_size), OE_VOCABS=tuple(oe_vocab_sizes),
         SHARDS=tuple(tuple(s) for s in shards), FUSE_HASH=tokens is not None,
-        HAS_OFFSETS=token_offsets is not None, BLOCK_R=block_rows,
+        HAS_OFFSETS=token_offsets is not None, HOST_MAPPED=host_mapped,
+        BLOCK_R=block_rows,
     )
     return output
 
