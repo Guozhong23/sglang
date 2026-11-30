@@ -35,7 +35,12 @@ def _welm_oe_lookup_kernel(
     features = tl.arange(0, 512)
     for task in range(start, end):
         task_branch = task // row_tiles
-        logical_row = (task - task_branch * row_tiles) * BLOCK_R + tl.arange(0, BLOCK_R)
+        if HOST_MAPPED:
+            # Keep the row scalar: even arange(0, 1) makes the weight load a
+            # 2-D indirect gather over an int-derived pointer on Ascend A5.
+            logical_row = task - task_branch * row_tiles
+        else:
+            logical_row = (task - task_branch * row_tiles) * BLOCK_R + tl.arange(0, BLOCK_R)
         row_mask = logical_row < ROWS
         if FUSE_HASH:
             request = logical_row // WIDTH
@@ -93,11 +98,17 @@ def _welm_oe_lookup_kernel(
                                  index - added_start + org_end - org_start + padding)
                 valid = row_mask & (original | added)
                 # OE tables can exceed the signed 32-bit element-offset range.
-                address = local.to(tl.int64)[:, None] * 512 + features[None, :]
                 table = (weight0, weight1, weight2, weight3)[branch]
-                value = tl.load(table + address, mask=valid[:, None], other=0)
-                tl.store(output + row[:, None] * 2048 + branch * 512 + features[None, :],
-                         value, mask=row_mask[:, None])
+                if HOST_MAPPED:
+                    row_ptr = table + local.to(tl.int64) * 512
+                    value = tl.load(row_ptr + features, mask=valid, other=0)
+                    tl.store(output + row * 2048 + branch * 512 + features,
+                             value, mask=row_mask)
+                else:
+                    address = local.to(tl.int64)[:, None] * 512 + features[None, :]
+                    value = tl.load(table + address, mask=valid[:, None], other=0)
+                    tl.store(output + row[:, None] * 2048 + branch * 512 + features[None, :],
+                             value, mask=row_mask[:, None])
 
 
 def _launch_lookup(
@@ -109,13 +120,16 @@ def _launch_lookup(
     if rows == 0:
         return output
     cores = _welmv4_vector_core_count(output.device)
-    if block_rows is None:
+    # WeLM creates all four OE tables with the same host-offload setting.
+    host_mapped = getattr(tables[0], "_host_mapped_npu_allocation", None) is not None
+    if host_mapped:
+        # Scalar row addressing avoids the A5 int_to_ptr + indirect-load path.
+        block_rows = 1
+    elif block_rows is None:
         # At most 8 KiB of BF16 payload per tile, with extra room for the
         # gather addresses/masks in UB. Small BS keeps one row per branch/task.
         block_rows = min(8, triton.next_power_of_2(max(1, triton.cdiv(4 * rows, cores))))
     tasks = 4 * triton.cdiv(rows, block_rows)
-    # WeLM creates all four OE tables with the same host-offload setting.
-    host_mapped = getattr(tables[0], "_host_mapped_npu_allocation", None) is not None
     if host_mapped:
         # Tensor arguments trigger aclrtPointerGetAttributes, which CANN forbids
         # for host-mapped device addresses. Pass the owned mappings as integers.
