@@ -5151,7 +5151,7 @@ class ServerArgs:
                     "rebase does not transfer them across pipeline stages. "
                     "Use --pp-size 1; tensor parallel and attention DP remain supported."
                 )
-            if self.enable_torch_compile:
+            if self.enable_torch_compile and not is_npu():
                 logger.warning(
                     "Torch Compile is disabled for WeLMv4 on the rebased "
                     "runtime because its custom RMSNorm/RoPE/MoE clamp path "

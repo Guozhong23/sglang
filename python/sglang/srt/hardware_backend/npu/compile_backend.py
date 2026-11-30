@@ -1,4 +1,4 @@
-"""Regional npugraph_ex compilation inside an SGLang-owned NPU graph.
+"""npugraph_ex compilation inside an SGLang-owned NPU graph.
 
 This module has no torch/torch_npu/npugraph_ex import-time dependency. Models
 must explicitly expose a tuple of NpuCompileRegion objects as
@@ -45,18 +45,11 @@ def validate_npugraph_ex_config(
     enable_torch_compile: bool,
     world_size: int,
 ):
-    """Validate regional compilation without importing the NPU toolchain."""
+    """Validate static compilation without importing the NPU toolchain."""
     if not config.static_kernel:
         return
     if device != "npu" or not graph_enabled:
-        raise ValueError(
-            "Regional static kernel compilation requires NPU Decode/Verify Graph"
-        )
-    if enable_torch_compile:
-        raise ValueError(
-            "Regional static kernel compilation cannot be combined with "
-            "--enable-torch-compile (whole-model compilation)"
-        )
+        raise ValueError("Static kernel compilation requires NPU Decode/Verify Graph")
     if world_size > 1:
         try:
             local_world_size = int(os.environ.get("LOCAL_WORLD_SIZE", "0"))
@@ -135,11 +128,20 @@ class NpuCompileRegion:
     def is_active(self):
         return self._session is not None
 
+    @property
+    def is_whole_model(self):
+        return self._session is not None and self._session.whole_model
+
     @contextmanager
     def scope(self, *, exclude: bool = False):
         """Mark a group of tensor calls without putting stream waits into FX."""
         session = self._session
-        if session is None or not session.capturing or not session.config.super_kernel:
+        if (
+            session is None
+            or session.whole_model
+            or not session.capturing
+            or not session.config.super_kernel
+        ):
             yield
             return
         import torch
@@ -170,6 +172,10 @@ class NpuCompileRegion:
         session = self._session
         if session is None:
             return self._eager(*args, **kwargs)
+        if session.whole_model:
+            # Reuse the native-op adapter in the outer Dynamo trace. Neither a
+            # nested compile nor per-region capture state belongs in that trace.
+            return self._compile_fn(*args, **kwargs)
         if session.capturing:
             if self not in session.warmed:
                 raise RuntimeError(
@@ -185,12 +191,43 @@ class NpuCompileRegion:
         return self._compiled(*args, **kwargs)
 
 
+class NpuWholeModelScope:
+    """Host-only scope boundaries around the decoder, outside Dynamo graphs."""
+
+    def __init__(self, name: str):
+        import torch
+
+        self.name = name
+        self._session = None
+        # Warmup and capture use the same compiled tensor graphs. Reading
+        # session.capturing inside FX would specialize away the capture markers.
+        self.begin = torch.compiler.disable(self._begin)
+        self.end = torch.compiler.disable(self._end)
+
+    def _begin(self):
+        session = self._session
+        if session is not None and session.capturing and session.config.super_kernel:
+            import torch
+
+            torch.npu.super_kernel_scope_begin(self.name)
+            session.captured.add(self)
+
+    def _end(self):
+        session = self._session
+        if session is not None and session.capturing and session.config.super_kernel:
+            import torch
+
+            torch.npu.super_kernel_scope_end(self.name)
+
+
 class NpuCompileSession:
     """Warmup/capture state for one bucket; never used on the replay path."""
 
-    def __init__(self, regions, config: NpuCompileConfig):
+    def __init__(self, regions, config: NpuCompileConfig, *, whole_model_scope=None):
         self.regions = tuple(regions)
         self.config = config
+        self.whole_model_scope = whole_model_scope
+        self.whole_model = whole_model_scope is not None
         self.capturing = False
         self.warmed = set()
         self.captured = set()
@@ -201,11 +238,15 @@ class NpuCompileSession:
             raise RuntimeError("Concurrent/nested NPU regional capture is unsupported")
         for region in self.regions:
             region._session = self
+        if self.whole_model_scope is not None:
+            self.whole_model_scope._session = self
         try:
             yield self
         finally:
             for region in self.regions:
                 region._session = None
+            if self.whole_model_scope is not None:
+                self.whole_model_scope._session = None
 
     @contextmanager
     def capture(self):
@@ -216,7 +257,7 @@ class NpuCompileSession:
             self.capturing = False
 
     def optimize(self, graph):
-        if not self.captured:
+        if not self.captured and (not self.whole_model or self.config.super_kernel):
             raise RuntimeError("No registered NPU compile region ran during capture")
         if self.config.super_kernel:
             # In-place optimization of an already captured graph, before it
@@ -229,7 +270,7 @@ class NpuCompileSession:
                 graph.super_kernel_optimize()
 
 
-def prepare_npu_compile_regions(model, config: NpuCompileConfig):
+def prepare_npu_compile_regions(model, config: NpuCompileConfig, *, whole_model=False):
     """Resolve explicit model opt-in and prepare reusable compiled callables."""
     regions = tuple(getattr(model, "npu_compile_regions", ()))
     if not regions:
@@ -265,6 +306,11 @@ def prepare_npu_compile_regions(model, config: NpuCompileConfig):
                     "WeLM full MoE requires torch_npu "
                     "NPUGraph.super_kernel_optimize(optimize_options=...)"
                 )
+    if whole_model:
+        # These objects only select the already integrated native kernels. The
+        # graph runner owns the single outer torch.compile callable and backend.
+        return regions
+
     from sglang.srt.compilation.torch_compile_decoration import (
         set_torch_compile_cache_config,
     )

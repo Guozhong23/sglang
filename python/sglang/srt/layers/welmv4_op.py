@@ -338,10 +338,26 @@ def mmq_style_norm_after_attn(
     eps: float,
     *,
     return_fp32_out: bool = True,
+    npu_native_weights: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
     assert hidden_states.dim() == 2
     assert residual.dim() == 2
     assert hidden_states.shape == residual.shape
+    if npu_native_weights is not None:
+        import torch_npu
+
+        # Whole-model Decode/Verify deliberately removes both intermediate
+        # BF16 roundings. Keep the residual and optional router input in FP32.
+        onorm_fp32, rnorm_fp32 = npu_native_weights
+        first_fp32, _ = torch_npu.npu_rms_norm(hidden_states.float(), onorm_fp32, eps)
+        normalized_fp32, _, residual_out = torch_npu.npu_add_rms_norm(
+            first_fp32, residual, rnorm_fp32, eps
+        )
+        return (
+            normalized_fp32.to(hidden_states.dtype),
+            residual_out,
+            normalized_fp32 if return_fp32_out else None,
+        )
     hidden_states = hidden_states.contiguous()
     residual = residual.contiguous()
     onorm_weight = onorm_weight.contiguous()
@@ -448,6 +464,41 @@ class WelmV4FusedRMSNorm(MultiPlatformOp):
         self.eps = eps
         self.weight = nn.Parameter(torch.ones(hidden_size, dtype=weight_dtype))
         self.num_sms = _get_num_sms(multiplier=8)
+        self.register_buffer("npu_weight_fp32", None, persistent=False)
+
+    def prepare_npu_native(self):
+        """Cache after loading; preserve storage on same-shape weight refresh."""
+        if self.npu_weight_fp32 is None:
+            self.npu_weight_fp32 = self.weight.detach().to(torch.float32, copy=True)
+        else:
+            self.npu_weight_fp32.copy_(self.weight.detach())
+
+    def forward_npu_native(
+        self,
+        x: torch.Tensor,
+        residual: Optional[torch.Tensor] = None,
+        residual_after_layernorm: bool = False,
+        clone_fp32_out: bool = False,
+        output_dtype: Optional[torch.dtype] = None,
+    ):
+        """Native FP32 norm for opted-in target Decode/Verify, including eager."""
+        import torch_npu
+
+        x_fp32 = x.float()
+        if residual is None:
+            normalized_fp32, _ = torch_npu.npu_rms_norm(
+                x_fp32, self.npu_weight_fp32, self.eps
+            )
+            sum_fp32 = x_fp32
+        else:
+            normalized_fp32, _, sum_fp32 = torch_npu.npu_add_rms_norm(
+                x_fp32, residual, self.npu_weight_fp32, self.eps
+            )
+        output = normalized_fp32.to(output_dtype or x.dtype)
+        out_residual = output if residual_after_layernorm else sum_fp32
+        if clone_fp32_out:
+            return output, out_residual, normalized_fp32
+        return output, out_residual
 
     def forward_native(
         self,

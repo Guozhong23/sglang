@@ -385,6 +385,9 @@ class WeLMV4ModelNextN(nn.Module):
 
 
 class WeLMV4MoeForCausalLMNextN(WeLMV4MoeForCausalLM):
+    # The target's CLI compile flag must not opt the draft into a different path.
+    npu_whole_model_enabled = False
+
     def __init__(
         self,
         config: PretrainedConfig,

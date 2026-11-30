@@ -69,12 +69,18 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         )
         self._enable_torch_compile = getattr(
             cuda_graph_runner, "enable_torch_compile", False
+        ) and getattr(
+            cuda_graph_runner.model_runner.model, "npu_whole_model_enabled", True
         )
         self._compile_config = NpuCompileConfig.from_env()
         self._compile_bs = set()
         self._compile_regions = ()
         model_runner = cuda_graph_runner.model_runner
-        compile_target = self._compile_config.static_kernel and (
+        self._whole_model = self._enable_torch_compile and getattr(
+            model_runner.model, "npu_whole_model_enabled", False
+        )
+        self._whole_model_scope = None
+        compile_target = (self._compile_config.static_kernel or self._whole_model) and (
             not model_runner.is_draft_worker
             and (
                 cuda_graph_runner.capture_forward_mode.is_decode()
@@ -93,6 +99,9 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
                     model_runner.model, "npu_super_kernel_options", ()
                 ),
             )
+            if self._whole_model:
+                model_runner.model.npu_whole_model_compile_config = self._compile_config
+                self._whole_model_scope = model_runner.model.npu_whole_model_scope
             # An explicit empty declaration is a model's opt-out (e.g. both
             # WeLM region switches are off). Unintegrated models still error.
             compile_target = (
@@ -103,7 +112,12 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
 
             args = model_runner.server_args
             if getattr(cuda_graph_runner, "ragged_verify_mode", False):
-                raise ValueError("Regional NPU compilation requires fixed-width Verify")
+                raise ValueError("NPU compilation requires fixed-width Verify")
+            if self._enable_torch_compile and not self._whole_model:
+                raise ValueError(
+                    "This model has no whole-model static kernel integration; "
+                    "disable --enable-torch-compile to use regional compilation"
+                )
             validate_npugraph_ex_config(
                 config=self._compile_config,
                 device=model_runner.device,
@@ -123,7 +137,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
                     "No Decode/Verify capture bucket fits --torch-compile-max-bs"
                 )
             self._compile_regions = prepare_npu_compile_regions(
-                model_runner.model, self._compile_config
+                model_runner.model, self._compile_config, whole_model=self._whole_model
             )
         # Event of the last replay; the next rebind waits on it so the device is
         # done reading the host-side seq_lens array before we rewrite it.
@@ -148,7 +162,11 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
         post_warmup_hook: Optional[Callable[[], None]] = None,
     ) -> None:
         compile_session = (
-            NpuCompileSession(self._compile_regions, self._compile_config)
+            NpuCompileSession(
+                self._compile_regions,
+                self._compile_config,
+                whole_model_scope=self._whole_model_scope,
+            )
             if shape_key.size in self._compile_bs
             else None
         )
@@ -175,7 +193,7 @@ class NPUCudaGraphBackend(BaseCudaGraphBackend):
 
         graph = torch.npu.NPUGraph()
 
-        if self._enable_torch_compile:
+        if self._enable_torch_compile and not self._whole_model:
             skip_guard_context = torch.compiler.set_stance(skip_guard_eval_unsafe=True)
         else:
             skip_guard_context = empty_context()

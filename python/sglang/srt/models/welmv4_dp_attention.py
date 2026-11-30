@@ -965,6 +965,7 @@ class WelmDpAttentionExecutor:
                 residual=residual,
                 input_is_scattered=input_is_scattered,
                 defer_hidden_all_gather=defer_hidden_all_gather,
+                use_npu_native_norm=layer.use_npu_native_norm(forward_batch),
             )
             state = WelmDpLayerState(
                 hidden_states=hidden_states,
@@ -1194,6 +1195,7 @@ class WelmDpAttentionExecutor:
         layer: Any,
         hidden_states: torch.Tensor,
         residual: Optional[torch.Tensor],
+        use_npu_native_norm: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if hidden_states.shape[0] == 0:
             if residual is not None and residual.dtype != torch.float32:
@@ -1215,6 +1217,7 @@ class WelmDpAttentionExecutor:
                 residual,
                 residual_after_layernorm=True,
                 clone_fp32_out=True,
+                use_npu_native=use_npu_native_norm,
                 output_dtype=(
                     layer.input_layernorm.weight.dtype
                     if hidden_states.dtype == torch.float32
@@ -1226,6 +1229,7 @@ class WelmDpAttentionExecutor:
                 hidden_states,
                 residual,
                 residual_after_layernorm=False,
+                use_npu_native=use_npu_native_norm,
             )
             if residual.dtype != torch.float32:
                 residual = residual.to(torch.float32)
@@ -1240,9 +1244,13 @@ class WelmDpAttentionExecutor:
         residual: Optional[torch.Tensor],
         input_is_scattered: bool,
         defer_hidden_all_gather: bool,
+        use_npu_native_norm: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         hidden_states, residual = self._normalize_input(
-            layer=layer, hidden_states=hidden_states, residual=residual
+            layer=layer,
+            hidden_states=hidden_states,
+            residual=residual,
+            use_npu_native_norm=use_npu_native_norm,
         )
         if input_is_scattered and not defer_hidden_all_gather:
             hidden_states = welm_attn_all_gather_rows(
@@ -1439,6 +1447,7 @@ class WelmDpAttentionExecutor:
 
         assert residual is not None
         self._assert_fp32_residual(residual)
+        use_npu_native_norm = layer.use_npu_native_norm(forward_batch)
         if layer.self_attn.use_o_norm:
             attn_output, residual, _ = mmq_style_norm_after_attn(
                 attn_output,
@@ -1447,10 +1456,16 @@ class WelmDpAttentionExecutor:
                 layer.post_attention_layernorm.weight,
                 layer.post_attention_layernorm.eps,
                 return_fp32_out=False,
+                npu_native_weights=(
+                    layer.npu_post_norm_weights() if use_npu_native_norm else None
+                ),
             )
         else:
             attn_output, residual, _ = layer.post_attention_layernorm(
-                attn_output, residual, clone_fp32_out=True
+                attn_output,
+                residual,
+                clone_fp32_out=True,
+                use_npu_native=use_npu_native_norm,
             )
         self._assert_fp32_residual(residual)
         state.hidden_states = attn_output

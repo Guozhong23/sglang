@@ -1,5 +1,6 @@
-"""CPU-only checks for regional compile configuration and capture lifecycle."""
+"""CPU-only checks for NPU compile configuration and capture lifecycle."""
 
+import ast
 import importlib.util
 import os
 import sys
@@ -25,10 +26,10 @@ class TestNpuCompileBackend(unittest.TestCase):
             world_size=1,
         )
         cb.validate_npugraph_ex_config(**defaults)
+        cb.validate_npugraph_ex_config(**(defaults | dict(enable_torch_compile=True)))
         for invalid in (
             dict(device="cuda"),
             dict(graph_enabled=False),
-            dict(enable_torch_compile=True),
         ):
             with self.subTest(invalid=invalid), self.assertRaises(ValueError):
                 cb.validate_npugraph_ex_config(**(defaults | invalid))
@@ -83,6 +84,55 @@ class TestNpuCompileBackend(unittest.TestCase):
             cb.get_npugraph_ex_backend(cb.NpuCompileConfig(True))
         self.assertIs(raised.exception, failure)
 
+    def test_whole_model_patch_uses_npugraphex_and_keeps_draft_eager(self):
+        # Load the real hook without importing an NPU graph runner on this CPU.
+        path = Path(cb.__file__).parent / "graph_runner" / "npu_graph_runner.py"
+        hook = next(
+            node
+            for node in ast.parse(path.read_text(encoding="utf-8")).body
+            if isinstance(node, ast.FunctionDef) and node.name == "patch_model_npu"
+        )
+        torch = SimpleNamespace(
+            nn=SimpleNamespace(Module=object),
+            no_grad=lambda: lambda fn: fn,
+            compile=Mock(side_effect=lambda fn, **kwargs: fn),
+        )
+        legacy_backend = Mock()
+        namespace = dict(
+            contextmanager=contextmanager,
+            torch=torch,
+            GroupCoordinator=object,
+            get_compiler_backend=legacy_backend,
+        )
+        exec(
+            compile(ast.Module(body=[hook], type_ignores=[]), str(path), "exec"),
+            namespace,
+        )
+        patch_model = namespace["patch_model_npu"]
+        model = SimpleNamespace(
+            forward=Mock(),
+            npu_whole_model_enabled=True,
+            npu_whole_model_compile_config=cb.NpuCompileConfig(True, True),
+        )
+        with patch.object(cb, "get_npugraph_ex_backend") as factory:
+            with patch_model(model, True, 4, None) as forward:
+                self.assertIs(forward, model.forward)
+            factory.assert_called_once_with(model.npu_whole_model_compile_config)
+            self.assertFalse(torch.compile.call_args.kwargs["fullgraph"])
+            self.assertFalse(torch.compile.call_args.kwargs["dynamic"])
+            legacy_backend.assert_not_called()
+            torch.compile.reset_mock()
+            factory.reset_mock()
+            model.npu_whole_model_enabled = False
+            with patch_model(model, True, 4, None) as forward:
+                self.assertIs(forward, model.forward)
+            torch.compile.assert_not_called()
+            factory.assert_not_called()
+            del model.npu_whole_model_enabled
+            with patch_model(model, True, 4, None):
+                self.assertTrue(torch.compile.call_args.kwargs["fullgraph"])
+            legacy_backend.assert_called_once_with("npugraph_ex")
+
 
 class TestNpuRegionalCapture(unittest.TestCase):
     def setUp(self):
@@ -91,7 +141,9 @@ class TestNpuRegionalCapture(unittest.TestCase):
         self.configure_cache = Mock()
 
         class Graph:
-            def super_kernel_optimize(self):
+
+            def super_kernel_optimize(self, optimize_options=None):
+                self.optimize_options = optimize_options
                 events.append("optimize")
 
             def replay(self):
@@ -114,6 +166,7 @@ class TestNpuRegionalCapture(unittest.TestCase):
 
         self.torch = SimpleNamespace(
             compile=Mock(side_effect=compile_fn),
+            compiler=SimpleNamespace(disable=lambda fn: fn),
             no_grad=lambda: lambda fn: fn,
             npu=SimpleNamespace(
                 NPUGraph=Graph,
@@ -290,7 +343,7 @@ class TestNpuRegionalCapture(unittest.TestCase):
         initializer = Mock()
         self.runner.model_runner.model.init_npu_compile_regions = initializer
         backend = self.make_backend(cb.NpuCompileConfig(True, True))
-        initializer.assert_called_once_with()
+        initializer.assert_called_once_with(capture_forward_mode=mode)
         backend.capture_one(type("Key", (), {"size": 1})(), lambda: self.region(2))
         self.assertIn("optimize", self.events)
         self.events.clear()
@@ -340,6 +393,88 @@ class TestNpuRegionalCapture(unittest.TestCase):
         self.assertEqual(
             self.events, ["scope_begin", "scope_begin", "scope_end", "scope_end"]
         )
+
+    def enable_whole_model(self):
+        self.runner.enable_torch_compile = True
+        model = self.runner.model_runner.model
+        model.npu_whole_model_enabled = True
+        model.npu_whole_model_scope = cb.NpuWholeModelScope("welm.decoder")
+        model.npu_super_kernel_options = (("auto_op_parallel", 1),)
+        return model.npu_whole_model_scope
+
+    def test_whole_model_reuses_native_ops_without_nested_compile_or_scopes(self):
+        scope = self.enable_whole_model()
+        eager = Mock(return_value=3)
+        native = Mock(return_value=7)
+        region = cb.NpuCompileRegion("attention", eager, compile_fn=native)
+        self.runner.model_runner.model.npu_compile_regions = (region,)
+
+        def forward():
+            scope.begin()
+            try:
+                with region.scope(), region.scope(exclude=True):
+                    return region(1)
+            finally:
+                scope.end()
+
+        for verify in (False, True):
+            self.runner.capture_forward_mode.is_decode = lambda: not verify
+            self.runner.capture_forward_mode.is_target_verify = lambda: verify
+            for static, sk in ((False, False), (True, False), (True, True)):
+                with self.subTest(verify=verify, static=static, sk=sk):
+                    backend = self.make_backend(cb.NpuCompileConfig(static, sk))
+                    self.events.clear()
+                    key = type("Key", (), {"size": 1})()
+                    backend.capture_one(key, forward)
+                    expected = ["capture_begin"]
+                    if sk:
+                        expected += ["scope_begin", "scope_end"]
+                    expected += ["capture_end"] + (["optimize"] if sk else [])
+                    self.assertEqual(self.events, expected)
+                    self.assertEqual(backend.replay(key, None), 7)
+                    if sk:
+                        self.assertEqual(
+                            backend._graphs[key].optimize_options,
+                            {"auto_op_parallel": 1},
+                        )
+                    self.assertIsNone(scope._session)
+                    self.assertFalse(region.is_active)
+                    self.events.clear()
+                    fallback = type("Key", (), {"size": 4})()
+                    backend.capture_one(fallback, forward)
+                    self.assertEqual(self.events, ["capture_begin", "capture_end"])
+                    self.assertEqual(backend.replay(fallback, None), 3)
+        # Only patch_model_npu compiles in this mode; regional preparation must
+        # not construct another backend, compile callable, or Dynamo cache policy.
+        self.backend_factory.assert_not_called()
+        self.torch.compile.assert_not_called()
+        self.configure_cache.assert_not_called()
+
+    def test_whole_model_requires_scope_and_cleans_up_capture_failure(self):
+        scope = self.enable_whole_model()
+        backend = self.make_backend(cb.NpuCompileConfig(True, True))
+        key = type("Key", (), {"size": 1})()
+        with self.assertRaisesRegex(RuntimeError, "No registered"):
+            backend.capture_one(key, lambda: self.region(1))
+        self.assertFalse(backend._graphs)
+        self.assertIsNone(scope._session)
+
+        def forward():
+            scope.begin()
+            try:
+                if scope._session.capturing:
+                    raise RuntimeError("capture failed")
+                return self.region(1)
+            finally:
+                scope.end()
+
+        self.events.clear()
+        with self.assertRaisesRegex(RuntimeError, "capture failed"):
+            backend.capture_one(key, forward)
+        self.assertEqual(self.events, ["capture_begin", "scope_begin", "scope_end"])
+        self.assertFalse(backend._graphs)
+        self.assertIsNone(scope._session)
+        self.assertFalse(self.region.is_active)
 
 
 if __name__ == "__main__":

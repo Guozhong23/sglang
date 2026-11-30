@@ -645,11 +645,12 @@ class Envs:
     SGLANG_MLX_CLEAR_CACHE_STEPS = EnvInt(256)
 
     # NPU
-    # Explicit model regions only; independent of whole-model torch.compile.
+    # NPU graph compilation: explicit regions or opted-in whole-model compile.
     SGLANG_NPU_ENABLE_STATIC_KERNEL = EnvBool(False)
     SGLANG_NPU_ENABLE_SUPERKERNEL = EnvBool(False)
     # WeLM regional compilation; require SGLANG_NPU_ENABLE_STATIC_KERNEL.
     # Only selected target Decode/Verify graph buckets use these regions.
+    # Ignored for the target when --enable-torch-compile selects the whole decoder.
     WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ = EnvBool(False)
     # 0: disabled; 1: routed GMM/SwiGLU/GMM; 2: Decode full MoE (950DT BF16 ops).
     WELM_NPU_SUPERKERNEL_MOE = EnvInt(0)

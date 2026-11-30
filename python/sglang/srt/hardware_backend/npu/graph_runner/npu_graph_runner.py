@@ -190,11 +190,19 @@ def patch_model_npu(
     num_tokens: int,
     tp_group: GroupCoordinator,
 ):
-    if enable_compile:
-        backend = get_compiler_backend("npugraph_ex")
+    if enable_compile and getattr(model, "npu_whole_model_enabled", True):
+        whole_model = getattr(model, "npu_whole_model_enabled", False)
+        if whole_model:
+            from sglang.srt.hardware_backend.npu.compile_backend import (
+                get_npugraph_ex_backend,
+            )
+
+            backend = get_npugraph_ex_backend(model.npu_whole_model_compile_config)
+        else:
+            backend = get_compiler_backend("npugraph_ex")
         yield torch.compile(
             torch.no_grad()(model.forward),
-            fullgraph=True,
+            fullgraph=not whole_model,
             dynamic=False,
             backend=backend,
         )

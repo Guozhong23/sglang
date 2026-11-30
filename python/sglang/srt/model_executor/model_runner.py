@@ -952,7 +952,10 @@ class ModelRunner:
             self.war_required_for_welm
             and not self.server_args.enable_pdmux
             and not self.server_args.enable_two_batch_overlap
-            and not self.server_args.enable_torch_compile
+            and (
+                not self.server_args.enable_torch_compile
+                or getattr(self.model, "npu_whole_model_enabled", False)
+            )
             and not self.server_args.enable_unified_memory
             and not envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
         )

@@ -100,6 +100,7 @@ from sglang.srt.model_executor.forward_context import get_attn_backend
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models.welmv4_dp_attention import (
     WelmDpAttentionExecutor,
+    WelmMoeTransport,
     WelmRunnerParallelPlan,
     WelmRunnerRole,
     get_welm_runner_build_plan_for_init,
@@ -306,6 +307,13 @@ def _get_welm_fused_qkv_mx_program(
     return program
 
 
+@torch.compiler.disable
+def _signal_welm_graph_read_done(read_done):
+    # This host action differs between warmup and capture. Never specialize its
+    # once-per-capture write away while compiling the surrounding tensor code.
+    read_done.signal_once()
+
+
 class WelmV4CommunicatorRMSNorm(nn.Module):
     """Adapt WeLM fused RMSNorm to LayerCommunicator's return-value contract."""
 
@@ -321,6 +329,7 @@ class WelmV4CommunicatorRMSNorm(nn.Module):
         x: torch.Tensor,
         residual: Optional[torch.Tensor] = None,
         post_residual_addition: Optional[torch.Tensor] = None,
+        use_npu_native: bool = False,
         **kwargs,
     ):
         if post_residual_addition is not None:
@@ -329,7 +338,8 @@ class WelmV4CommunicatorRMSNorm(nn.Module):
                 if residual is None
                 else residual + post_residual_addition
             )
-        output = self.norm(x, residual, **kwargs)
+        norm = self.norm.forward_npu_native if use_npu_native else self.norm
+        output = norm(x, residual, **kwargs)
         if not kwargs and residual is None and isinstance(output, tuple):
             return output[0]
         return output
@@ -935,6 +945,9 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         )
         self.layer_id = layer_id
         self.is_nextn = is_nextn
+        self.npu_whole_model_enabled = (
+            _is_npu and not is_nextn and get_global_server_args().enable_torch_compile
+        )
         self.num_hidden_layers = int(
             getattr(config, "num_target_hidden_layers", 0)
         ) + int(config.num_hidden_layers)
@@ -1090,7 +1103,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and moe_clamp_limit is None
         )
 
-    def enable_npu_full_moe_regions(self, name: str):
+    def enable_npu_full_moe_regions(self, name: str, *, use_local_ep: bool = False):
         from sglang.srt.batch_overlap.two_batch_overlap import MaybeTboDeepEPDispatcher
         from sglang.srt.hardware_backend.npu.compile_backend import NpuCompileRegion
         from sglang.srt.hardware_backend.npu.moe.topk import (
@@ -1101,39 +1114,51 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         from sglang.srt.hardware_backend.npu.quantization.moe_methods import (
             NPUUnquantMoEMethod,
         )
+        from sglang.srt.layers.moe.token_dispatcher.ascend_tp import AscendTPDispatcher
         from sglang.srt.layers.moe.token_dispatcher.deepep import DeepEPDispatcher
 
         if self._npu_full_moe_regions is not None:
             return tuple(self._npu_full_moe_regions.values())
-        dispatcher = self.experts.dispatcher
-        if isinstance(dispatcher, MaybeTboDeepEPDispatcher):
-            # Even without TBO, the factory wraps the actual DeepEP dispatcher.
-            # Bind its compile adapter while preserving the outer dispatch hooks.
-            if len(dispatcher._inners) != 1:
+        use_tp_moe = self.npu_whole_model_enabled and isinstance(
+            self.experts.dispatcher, AscendTPDispatcher
+        )
+        if not (use_local_ep or use_tp_moe):
+            dispatcher = self.experts.dispatcher
+            if isinstance(dispatcher, MaybeTboDeepEPDispatcher):
+                # Even without TBO, the factory wraps the actual DeepEP dispatcher.
+                # Bind its compile adapter while preserving the outer dispatch hooks.
+                if len(dispatcher._inners) != 1:
+                    raise ValueError(
+                        "WeLM full MoE compilation requires a single DeepEP dispatcher; "
+                        "two-batch overlap is not supported"
+                    )
+                dispatcher = dispatcher._inners[0]
+            if not isinstance(dispatcher, DeepEPDispatcher):
                 raise ValueError(
-                    "WeLM full MoE compilation requires a single DeepEP dispatcher; "
-                    "two-batch overlap is not supported"
+                    "WeLM full MoE requires DeepEPDispatcher, got "
+                    f"{type(dispatcher).__name__}"
                 )
-            dispatcher = dispatcher._inners[0]
-        if not isinstance(dispatcher, DeepEPDispatcher):
-            raise ValueError(
-                "WeLM full MoE requires DeepEPDispatcher, got "
-                f"{type(dispatcher).__name__}"
-            )
         if (
             self.is_nextn
-            or get_parallel().moe_tp_size != 1
+            or (not use_tp_moe and get_parallel().moe_tp_size != 1)
             or not isinstance(self.experts.w13_kernel, NPUUnquantMoEMethod)
             or not isinstance(self.experts.w2_kernel, NPUUnquantMoEMethod)
             or self.experts.w13_weight.dtype != torch.bfloat16
             or self.experts.w2_weight.dtype != torch.bfloat16
         ):
-            raise ValueError("WeLM full MoE requires BF16 low-latency EP with MoE TP=1")
-        if getattr(self.custom_routing_function, "func", None) is not expert_bias_routing:
+            raise ValueError("WeLM full MoE requires BF16 experts and MoE TP=1 for EP")
+        if (
+            getattr(self.custom_routing_function, "func", None)
+            is not expert_bias_routing
+        ):
             raise ValueError("WeLM full MoE currently requires expert-bias routing")
-        if self.shared_expert is not None and (
-            self.shared_expert.gate_up_proj.tp_size != 1
-            or self.shared_expert.down_proj.tp_size != 1
+        if (
+            not use_tp_moe
+            and self.shared_expert is not None
+            and (
+                self.shared_expert.gate_up_proj.tp_size != 1
+                or self.shared_expert.down_proj.tp_size != 1
+            )
         ):
             raise ValueError("WeLM full MoE requires a replicated shared expert")
 
@@ -1150,17 +1175,27 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             regions["shared"] = NpuCompileRegion(
                 name + ".shared",
                 self._forward_shared_expert,
-                compile_fn=self._npu_moe_shared,
+                # TP shared experts return partials. Keep their original linear
+                # wrappers; forward() reduces the expert+shared sum exactly once.
+                compile_fn=None if use_tp_moe else self._npu_moe_shared,
                 external_scope=True,
             )
             regions["merge"] = NpuCompileRegion(
                 name + ".merge", self._npu_moe_merge, external_scope=True
             )
-        runner_core = self.experts.quant_method.runner.runner_core
-        regions["ffn"] = runner_core.enable_welm_compile_region(
-            name + ".routed_ffn", external_scope=True
-        )
-        regions.update(dispatcher.enable_welm_full_moe_compile(name))
+        if not use_tp_moe:
+            runner_core = self.experts.quant_method.runner.runner_core
+            regions["ffn"] = runner_core.enable_welm_compile_region(
+                name + ".routed_ffn", external_scope=True
+            )
+        # TP routing and activation already use native ops, including the
+        # post-SiLU clamp. Trace that runner directly; the SwigluGroup adapter
+        # is needed for DeepEP's Triton activation, not the TP activation.
+        if not (use_local_ep or use_tp_moe):
+            regions.update(dispatcher.enable_welm_full_moe_compile(name))
+        # Local EP already uses native init-routing/token-unpermute. The outer
+        # decoder trace includes them and the existing EP AllReduce directly;
+        # it needs neither LL pack nor an LL Buffer/compile adapter.
         self._npu_full_moe_topk = partial(
             fused_topk_npu,
             topk_config=self.topk.topk_config,
@@ -1325,14 +1360,26 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             full_moe = None
         if full_moe is not None and (
             forward_batch is None
-            or not forward_batch.forward_mode.is_decode()
+            or not (
+                forward_batch.forward_mode.is_decode()
+                or (
+                    self.npu_whole_model_enabled
+                    and forward_batch.forward_mode.is_target_verify()
+                )
+            )
             or get_forward().is_extend_in_batch
-            or use_welm_local_ep_moe
+            or (use_welm_local_ep_moe and not self.npu_whole_model_enabled)
             or use_welm_prefill_megamoe
-            or self._resolve_deepep_mode_for_topk(False) != DeepEPMode.LOW_LATENCY
+            or (
+                not use_welm_local_ep_moe
+                and get_moe_a2a_backend().is_deepep()
+                and self._resolve_deepep_mode_for_topk(False) != DeepEPMode.LOW_LATENCY
+            )
         ):
             raise RuntimeError(
-                "WeLM full MoE capture requires a pure Decode low-latency batch"
+                "WeLM full MoE capture requires low-latency Decode, or target "
+                "Decode/Verify with TP, local EP or low-latency dispatch "
+                "in whole-model mode"
             )
         shared_forward = (
             full_moe.get("shared")
@@ -1373,10 +1420,13 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and not force_serial_shared_expert
             and not use_welm_prefill_megamoe
             and envs.SGLANG_NPU_USE_MULTI_STREAM.get()
-            # Stage 2 serializes shared experts for Decode/Verify only;
+            # Full MoE/whole-model mode serializes shared experts for Decode/Verify;
             # mirror prefill and other multi-stream users retain their policy.
             and not (
-                envs.WELM_NPU_SUPERKERNEL_MOE.get() == 2
+                (
+                    self.npu_whole_model_enabled
+                    or envs.WELM_NPU_SUPERKERNEL_MOE.get() == 2
+                )
                 and forward_batch is not None
                 and (
                     forward_batch.forward_mode.is_decode()
@@ -3800,6 +3850,13 @@ class Qwen2MoeAttention(nn.Module):
             # Fused QKV has already completed norm/RoPE; keep gate GEMM on
             # the main stream after attention instead of overlapping it.
             and fused_qkv is None
+            # If QKV falls back, its gate wait would lie inside the decoder-wide
+            # SK scope. Serialize only this capture's gate, not other stream users.
+            and not (
+                self._npu_flash_region is not None
+                and self._npu_flash_region.is_whole_model
+                and envs.SGLANG_NPU_ENABLE_SUPERKERNEL.get()
+            )
         )
         if enable_npu_gate_alt_stream:
             device_module = torch.get_device_module()
@@ -4046,6 +4103,9 @@ class Qwen2MoeDecoderLayer(nn.Module):
         )
         self.is_nextn = is_nextn
         self.hidden_size = config.hidden_size
+        self.npu_whole_model_enabled = (
+            _is_npu and not is_nextn and get_global_server_args().enable_torch_compile
+        )
         # Transformers v5 standardizes legacy rope_scaling into
         # rope_parameters and renames ``type`` to ``rope_type``. Keep the old
         # field as a fallback for remote configs based on Transformers v4.
@@ -4336,6 +4396,18 @@ class Qwen2MoeDecoderLayer(nn.Module):
             out=forward_batch.welm_decode_tp_invalid_mask,
         )
 
+    def use_npu_native_norm(self, forward_batch: ForwardBatch) -> bool:
+        return self.npu_whole_model_enabled and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+
+    def npu_post_norm_weights(self):
+        return (
+            self.self_attn.o_norm.npu_weight_fp32,
+            self.post_attention_layernorm.norm.npu_weight_fp32,
+        )
+
     def _npu_prefill_deepep_prepare_attention(
         self,
         hidden_states: torch.Tensor,
@@ -4343,6 +4415,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
         *,
         residual_after_layernorm: bool,
         defer_hidden_all_gather: bool = False,
+        use_npu_native_norm: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
         if residual is None or hidden_states.shape != residual.shape:
             raise RuntimeError(
@@ -4356,12 +4429,14 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 residual,
                 residual_after_layernorm=True,
                 clone_fp32_out=True,
+                use_npu_native=use_npu_native_norm,
             )
         else:
             local_hidden_states, local_residual = self.input_layernorm(
                 hidden_states,
                 residual,
                 residual_after_layernorm=False,
+                use_npu_native=use_npu_native_norm,
             )
         if local_residual.dtype != torch.float32:
             raise RuntimeError(
@@ -4379,6 +4454,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
         *,
         use_mmq_norm_after_attn: bool,
         input_is_reduce_scattered: bool = False,
+        use_npu_native_norm: bool = False,
     ) -> Tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         if hidden_states.dim() != 2 or residual is None or residual.dim() != 2:
             raise RuntimeError(
@@ -4438,14 +4514,23 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 self.post_attention_layernorm.weight,
                 self.post_attention_layernorm.eps,
                 return_fp32_out=False,
+                npu_native_weights=(
+                    self.npu_post_norm_weights() if use_npu_native_norm else None
+                ),
             )
 
         if self.self_attn.o_norm is not None:
-            local_hidden_states, _ = self.self_attn.o_norm(local_hidden_states)
+            o_norm = (
+                self.self_attn.o_norm.forward_npu_native
+                if use_npu_native_norm
+                else self.self_attn.o_norm
+            )
+            local_hidden_states, _ = o_norm(local_hidden_states)
         return self.post_attention_layernorm(
             local_hidden_states,
             local_residual,
             clone_fp32_out=True,
+            use_npu_native=use_npu_native_norm,
         )
 
     def _npu_prefill_replicate_kv_mirror_residual(
@@ -4638,6 +4723,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
         residual_after_layernorm = (
             self.ppln and self.layer_id not in self.prenorm_layer_idx
         )
+        use_npu_native_norm = self.use_npu_native_norm(forward_batch)
         use_npu_prefill_deepep_scattered = (
             self._use_npu_prefill_deepep_scattered(hidden_states, forward_batch)
         )
@@ -4786,6 +4872,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 defer_hidden_all_gather=(
                     defer_mxfp8_hidden_ag or defer_bf16_fused_qkv_ag
                 ),
+                use_npu_native_norm=use_npu_native_norm,
             )
             # Judge the actual norm output, not the potentially FP32 incoming
             # hidden. Restore the original AG before any QKV/cache side effects
@@ -4801,9 +4888,12 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 residual,
                 residual_after_layernorm=residual_after_layernorm,
                 clone_fp32_out=True,
-                output_dtype=self.input_layernorm.weight.dtype
-                if hidden_states.dtype == torch.float32
-                else hidden_states.dtype,
+                output_dtype=(
+                    self.input_layernorm.weight.dtype
+                    if hidden_states.dtype == torch.float32
+                    else hidden_states.dtype
+                ),
+                use_npu_native=use_npu_native_norm,
             )
         else:
             # 纯TP layer1
@@ -4811,6 +4901,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 hidden_states,
                 residual,
                 residual_after_layernorm=residual_after_layernorm,
+                use_npu_native=use_npu_native_norm,
             )
         if qkv_prefetch_started:
             # Keep CMO overlap bounded to input RMSNorm; QKV starts afterwards.
@@ -4936,6 +5027,7 @@ class Qwen2MoeDecoderLayer(nn.Module):
                     residual,
                     use_mmq_norm_after_attn=use_mmq_norm_after_attn,
                     input_is_reduce_scattered=oproj_output_is_reduce_scattered,
+                    use_npu_native_norm=use_npu_native_norm,
                 )
             )
         elif use_mmq_norm_after_attn:
@@ -4946,6 +5038,9 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 self.post_attention_layernorm.weight,
                 self.post_attention_layernorm.eps,
                 return_fp32_out=False,
+                npu_native_weights=(
+                    self.npu_post_norm_weights() if use_npu_native_norm else None
+                ),
             )
         else:
             (
@@ -4953,7 +5048,10 @@ class Qwen2MoeDecoderLayer(nn.Module):
                 residual,
                 hidden_states_fp32,
             ) = self.post_attention_layernorm(
-                hidden_states, residual, clone_fp32_out=True
+                hidden_states,
+                residual,
+                clone_fp32_out=True,
+                use_npu_native=use_npu_native_norm,
             )
         if router_prefetch_started:
             # Keep CMO overlap bounded to post-attention RMSNorm.
@@ -5097,6 +5195,16 @@ class Qwen2MoeModel(nn.Module):
     ) -> None:
         super().__init__()
         self.config = config
+        self.npu_whole_model_enabled = (
+            _is_npu and get_global_server_args().enable_torch_compile
+        )
+        self.npu_whole_model_scope = None
+        if self.npu_whole_model_enabled:
+            from sglang.srt.hardware_backend.npu.compile_backend import (
+                NpuWholeModelScope,
+            )
+
+            self.npu_whole_model_scope = NpuWholeModelScope("welm.decoder")
         # Some WeLMv4 remote configs do not define pad_token_id.  Padding is
         # handled by SGLang's request metadata, so keep this optional just as
         # the mainline Qwen2 implementation does.
@@ -5829,8 +5937,12 @@ class Qwen2MoeModel(nn.Module):
         # All embedding/history reads and attention address preparation precede
         # this point. Leave OE computation and history updates unchanged.
         if forward_batch.welm_graph_read_done is not None:
-            forward_batch.welm_graph_read_done.signal_once()
+            if self.npu_whole_model_enabled:
+                _signal_welm_graph_read_done(forward_batch.welm_graph_read_done)
+            else:
+                forward_batch.welm_graph_read_done.signal_once()
 
+        dp_executor = None
         if self.start_layer < self.end_layer:
             first_local_layer = self.layers[self.start_layer]
             dp_executor = getattr(first_local_layer, "_welm_dp_executor", None)
@@ -5847,6 +5959,50 @@ class Qwen2MoeModel(nn.Module):
                     hidden_states, forward_batch
                 )
 
+        use_npu_native_norm = self.npu_whole_model_enabled and (
+            forward_batch.forward_mode.is_decode()
+            or forward_batch.forward_mode.is_target_verify()
+        )
+        if use_npu_native_norm:
+            # These host boundaries run on both warmup and capture, outside FX.
+            # Embedding/OE, read-done and input scratch precede the scope; the
+            # caller's LM head/logits processing follow it.
+            self.npu_whole_model_scope.begin()
+            try:
+                return self._forward_decoder(
+                    positions,
+                    hidden_states,
+                    residual,
+                    forward_batch,
+                    dp_executor,
+                    graph,
+                    split_mirror,
+                    use_npu_native_norm=True,
+                )
+            finally:
+                self.npu_whole_model_scope.end()
+        return self._forward_decoder(
+            positions,
+            hidden_states,
+            residual,
+            forward_batch,
+            dp_executor,
+            graph,
+            split_mirror,
+        )
+
+    def _forward_decoder(
+        self,
+        positions,
+        hidden_states,
+        residual,
+        forward_batch,
+        dp_executor,
+        graph,
+        split_mirror,
+        *,
+        use_npu_native_norm=False,
+    ):
         aux_hidden_states = []
         if forward_batch.can_run_tbo:
             hidden_states, residual = model_forward_maybe_tbo(
@@ -5898,7 +6054,14 @@ class Qwen2MoeModel(nn.Module):
             if hidden_states.shape[0] != 0:
                 if residual is None:
                     pre_norm_hidden_states = hidden_states
-                    hidden_states, _ = self.norm(hidden_states)
+                    if use_npu_native_norm:
+                        hidden_states = torch_npu.npu_rms_norm(
+                            hidden_states.to(self.norm.weight.dtype),
+                            self.norm.weight,
+                            self.norm.eps,
+                        )[0].to(hidden_states.dtype)
+                    else:
+                        hidden_states, _ = self.norm(hidden_states)
                 else:
                     last_layer = self.layers[self.end_layer - 1]
                     final_experts_output = getattr(
@@ -5920,17 +6083,18 @@ class Qwen2MoeModel(nn.Module):
                         if final_shared_output is not None:
                             hidden_states = hidden_states + final_shared_output.float()
                         pre_norm_hidden_states = hidden_states.to(self.norm.weight.dtype)
-                        hidden_states = F.rms_norm(
-                            pre_norm_hidden_states,
-                            self.norm.weight.shape,
-                            self.norm.weight,
-                            eps=self.norm.eps,
+                        hidden_states = self._final_rms_norm(
+                            pre_norm_hidden_states, use_npu_native_norm
                         )
                     else:
                         fused_norm = None
-                        if _is_npu and (
-                            forward_batch.forward_mode.is_decode()
-                            or forward_batch.forward_mode.is_target_verify()
+                        if (
+                            _is_npu
+                            and not use_npu_native_norm
+                            and (
+                                forward_batch.forward_mode.is_decode()
+                                or forward_batch.forward_mode.is_target_verify()
+                            )
                         ):
                             from sglang.srt.layers.welmv4_step_ops import welm_final_norm
 
@@ -5940,11 +6104,8 @@ class Qwen2MoeModel(nn.Module):
                         else:
                             hidden_states = hidden_states.float() + residual.float()
                             pre_norm_hidden_states = hidden_states.to(self.norm.weight.dtype)
-                            hidden_states = F.rms_norm(
-                                pre_norm_hidden_states,
-                                self.norm.weight.shape,
-                                self.norm.weight,
-                                eps=self.norm.eps,
+                            hidden_states = self._final_rms_norm(
+                                pre_norm_hidden_states, use_npu_native_norm
                             )
 
         if (
@@ -5964,6 +6125,20 @@ class Qwen2MoeModel(nn.Module):
             return hidden_states
 
         return hidden_states, aux_hidden_states
+
+    def _final_rms_norm(self, pre_norm_hidden_states, use_npu_native_norm):
+        # Retain the final BF16 pre-norm value published to MTP. The deliberate
+        # FP32 numerical change applies to decoder norms, not this MTP contract.
+        if use_npu_native_norm:
+            return torch_npu.npu_rms_norm(
+                pre_norm_hidden_states, self.norm.weight, self.norm.eps
+            )[0]
+        return F.rms_norm(
+            pre_norm_hidden_states,
+            self.norm.weight.shape,
+            self.norm.weight,
+            eps=self.norm.eps,
+        )
 
 
 class WeLMV4MoeForCausalLM(nn.Module):
@@ -6016,27 +6191,38 @@ class WeLMV4MoeForCausalLM(nn.Module):
         # off. Bind callables only after loader/quantization postprocessing.
         self.npu_compile_regions = ()
         self._npu_compile_regions_initialized = False
+        self.npu_whole_model_enabled = self.model.npu_whole_model_enabled
+        self.npu_whole_model_scope = self.model.npu_whole_model_scope
 
     def init_npu_compile_regions(self, *, capture_forward_mode=None):
         if self._npu_compile_regions_initialized:
             return
-        if not (_is_npu and envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get()):
+        whole_model = self.npu_whole_model_enabled
+        if not (
+            _is_npu and (whole_model or envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get())
+        ):
             return
-        flash_enabled = envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
-        ffn_mode = envs.WELM_NPU_SUPERKERNEL_MOE.get()
+        # The CLI selects the entire decoder. Old region switches do not select
+        # kernels or scopes in this mode, even when static/SK are disabled.
+        flash_enabled = whole_model or envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
+        ffn_mode = 2 if whole_model else envs.WELM_NPU_SUPERKERNEL_MOE.get()
         if ffn_mode not in (0, 1, 2):
             raise ValueError("WELM_NPU_SUPERKERNEL_MOE must be 0, 1 or 2")
-        # Stage 2 is Decode-only. Attention and mode 1 retain their existing
-        # Decode/Verify qualification; P, draft and verify do not enter full MoE.
+        # Legacy stage 2 remains Decode-only. Whole-model capture also binds the
+        # same native adapters for fixed-width target Verify.
         full_moe = (
             ffn_mode == 2
             and get_disagg().disaggregation_mode != "prefill"
-            and (capture_forward_mode is None or capture_forward_mode.is_decode())
+            and (
+                whole_model
+                or capture_forward_mode is None
+                or capture_forward_mode.is_decode()
+            )
         )
         self.npu_super_kernel_options = (("auto_op_parallel", 1),) if full_moe else ()
         if flash_enabled and not get_bool_env_var("WELM_NPU_USE_FLASH_ATTN", "False"):
             raise ValueError(
-                "WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ requires "
+                "WeLM whole-model/Flash regional compilation requires "
                 "WELM_NPU_USE_FLASH_ATTN=1"
             )
         regions = []
@@ -6049,9 +6235,31 @@ class WeLMV4MoeForCausalLM(nn.Module):
                     )
                 )
             if full_moe:
+                use_local_ep = False
+                if whole_model:
+                    executor = layer._welm_dp_executor
+                    if executor is not None:
+                        # Reuse the runtime planner for a pure Decode/Verify
+                        # capture round instead of forcing its transport to LL.
+                        batch_plan = executor.planner.resolve(
+                            has_ordinary_prefill=False,
+                            layer_id=layer.layer_id,
+                            enable_kv_mirror=False,
+                            use_decode_ll_rs_ag=executor.runner_plan.decode_rs_ag_enabled,
+                        )
+                        use_local_ep = (
+                            batch_plan.moe_transport
+                            is WelmMoeTransport.EXPLICIT_AG_LOCAL_SORT_EP_AR
+                        )
+                    else:
+                        use_local_ep = (
+                            layer.mlp.supports_welm_local_ep_moe
+                            and not getattr(layer, "welm_decode_rs_ag_enabled", False)
+                        )
                 regions.extend(
                     layer.mlp.enable_npu_full_moe_regions(
-                        f"welm.layer_{layer_id}.full_moe"
+                        f"welm.layer_{layer_id}.full_moe",
+                        use_local_ep=use_local_ep,
                     )
                 )
             elif ffn_mode == 1:
@@ -6525,6 +6733,11 @@ class WeLMV4MoeForCausalLM(nn.Module):
                 decoder_layer.mlp.prepare_npu_router_compute_weight_t(
                     decoder_layer.post_attention_layernorm.weight.dtype
                 )
+                if not is_nextn and self.npu_whole_model_enabled:
+                    decoder_layer.input_layernorm.norm.prepare_npu_native()
+                    decoder_layer.post_attention_layernorm.norm.prepare_npu_native()
+                    if decoder_layer.self_attn.o_norm is not None:
+                        decoder_layer.self_attn.o_norm.prepare_npu_native()
         # Preserve pair alignment while selecting consumers owned by this
         # model.  In particular, list[-0:] would return the entire source list
         # when a target-only model filters out all MTP consumers.

@@ -483,7 +483,10 @@ class AscendAttnBackend(AttentionBackend):
             and not model_runner.server_args.disable_cuda_graph
             and envs.SGLANG_NPU_ENABLE_STATIC_KERNEL.get()
             and envs.SGLANG_NPU_ENABLE_SUPERKERNEL.get()
-            and envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
+            and (
+                getattr(model_runner.model, "npu_whole_model_enabled", False)
+                or envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
+            )
         ):
             self._init_welm_flash_kv_aliases()
 
