@@ -2,8 +2,8 @@
 
 The allocation has two aliases over the same physical host memory:
 
-* ``cpu_view`` uses the original host pointer and is the only view used while
-  loading or inspecting weights.
+* ``cpu_view`` owns PyTorch-managed pinned host storage and is the only view
+  used while loading or inspecting weights.
 * ``npu_view`` uses the device pointer returned by ``acl.rt.host_register`` and
   is read by NPU embedding kernels.
 
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import logging
 import math
+import mmap
 import threading
 from typing import Any, Sequence
 
@@ -24,7 +25,7 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
-_HOST_PAGE_SIZE = 4096
+_HOST_PAGE_SIZE = mmap.PAGESIZE
 # aclrtHostRegisterType and the similarly named V2 flags intentionally use
 # different values.  This is ACL_HOST_REGISTER_MAPPED for host_register, not
 # ACL_HOST_REG_MAPPED (0x2) for host_register_v2.
@@ -32,14 +33,14 @@ _ACL_HOST_REGISTER_MAPPED = 0
 
 _PROBE_LOCK = threading.Lock()
 _PROBED_CONFIGS: set[tuple[int, torch.dtype]] = set()
+# A failed synchronization/unregister must not return still-mapped memory to
+# the pinned allocator for reuse. Retain it until process exit in that case.
+_UNRELEASED_HOST_TENSORS: list[torch.Tensor] = []
 
 
 def _synchronize_npu(device_id: int) -> None:
-    # torch_npu versions differ on whether synchronize accepts an explicit
-    # device. The model worker has already selected its current device, so the
-    # no-argument form is sufficient and is the most portable one.
-    del device_id
-    torch.npu.synchronize()
+    with torch.npu.device(device_id):
+        torch.npu.synchronize()
 
 
 def _load_acl():
@@ -56,6 +57,14 @@ def _load_acl():
 def _check_acl(ret: int, operation: str) -> None:
     if int(ret) != 0:
         raise RuntimeError(f"{operation} failed with ACL error code {int(ret)}")
+
+
+def _get_device_pointer(runtime: Any, host_ptr: int) -> int:
+    getter = getattr(runtime, "host_get_device_pointer", None)
+    if getter is None:
+        return 0
+    pointer, ret = getter(host_ptr, 0)
+    return int(pointer) if int(ret) == 0 and pointer else 0
 
 
 def _align_up(value: int, alignment: int = _HOST_PAGE_SIZE) -> int:
@@ -115,7 +124,7 @@ def _tensor_from_storage(
 
 
 class HostMappedNPUAllocation:
-    """Own an ACL-registered host allocation and its CPU/NPU tensor aliases."""
+    """Keep pinned host storage alive for its mapped NPU tensor alias."""
 
     def __init__(
         self,
@@ -123,6 +132,9 @@ class HostMappedNPUAllocation:
         acl_module: Any,
         host_base_ptr: int,
         host_ptr: int,
+        registration_ptr: int,
+        registered_bytes: int,
+        owns_registration: bool,
         dev_ptr: int,
         allocated_bytes: int,
         tensor_bytes: int,
@@ -135,6 +147,9 @@ class HostMappedNPUAllocation:
         self._acl = acl_module
         self.host_base_ptr = int(host_base_ptr)
         self.host_ptr = int(host_ptr)
+        self.registration_ptr = int(registration_ptr)
+        self.registered_bytes = int(registered_bytes)
+        self.owns_registration = owns_registration
         self.dev_ptr = int(dev_ptr)
         self.allocated_bytes = int(allocated_bytes)
         self.tensor_bytes = int(tensor_bytes)
@@ -153,15 +168,19 @@ class HostMappedNPUAllocation:
         if synchronize:
             _synchronize_npu(self.device_id)
 
-        if self.registered:
-            ret = self._acl.rt.host_unregister(self.host_ptr)
+        if self.registered and self.owns_registration:
+            with torch.npu.device(self.device_id):
+                ret = self._acl.rt.host_unregister(self.registration_ptr)
             _check_acl(ret, "acl.rt.host_unregister")
-            self.registered = False
-        if not self.freed:
-            ret = self._acl.rt.free_host(self.host_base_ptr)
-            _check_acl(ret, "acl.rt.free_host")
-            self.freed = True
-        self.closed = not self.registered and self.freed
+        self.registered = False
+        # Only PyTorch may release this allocation. Drop the aliases after the
+        # device is finished and our mapping has been removed.
+        self.npu_view = None
+        self.npu_storage = None
+        self.cpu_view = None
+        self.cpu_storage = None
+        self.freed = True
+        self.closed = True
 
     def __del__(self) -> None:
         if getattr(self, "closed", True):
@@ -169,28 +188,24 @@ class HostMappedNPUAllocation:
         try:
             self.close(synchronize=True)
         except Exception:
-            # The ACL runtime may already be torn down during interpreter exit.
-            # Leaking here is safer than freeing memory still referenced by a
-            # device task; the operating system reclaims it with the process.
-            pass
+            _UNRELEASED_HOST_TENSORS.append(self.cpu_view)
 
 
 def _best_effort_release_partial(
     acl_module: Any,
-    host_base_ptr: int | None,
-    host_ptr: int | None,
-    registered: bool,
+    cpu_view: torch.Tensor | None,
+    registration_ptr: int | None,
+    owns_registration: bool,
 ) -> None:
-    if registered and host_ptr is not None:
+    if owns_registration and registration_ptr is not None:
         try:
-            acl_module.rt.host_unregister(host_ptr)
+            ret = acl_module.rt.host_unregister(registration_ptr)
+            _check_acl(ret, "acl.rt.host_unregister")
         except Exception:
-            pass
-    if host_base_ptr is not None:
-        try:
-            acl_module.rt.free_host(host_base_ptr)
-        except Exception:
-            pass
+            _UNRELEASED_HOST_TENSORS.append(cpu_view)
+            logger.exception(
+                "Retaining pinned embedding storage after unregister failed"
+            )
 
 
 def _allocate_without_probe(
@@ -201,59 +216,73 @@ def _allocate_without_probe(
     acl_module = _load_acl()
     shape = tuple(int(dim) for dim in shape)
     tensor_bytes = _tensor_nbytes(shape, dtype)
-    # acl.rt.malloc_host guarantees only 64-byte alignment while
-    # acl.rt.host_register requires a 4 KiB page-aligned host address.
-    allocated_bytes = tensor_bytes + _HOST_PAGE_SIZE - 1
-    host_base_ptr = None
-    host_ptr = None
-    registered = False
+    cpu_view = None
+    registration_ptr = None
+    owns_registration = False
 
-    try:
-        host_base_ptr, ret = acl_module.rt.malloc_host(allocated_bytes)
-        _check_acl(ret, "acl.rt.malloc_host")
-        host_base_ptr = int(host_base_ptr)
-        host_ptr = _align_up(host_base_ptr)
-        if host_ptr + tensor_bytes > host_base_ptr + allocated_bytes:
-            raise RuntimeError("internal error while aligning ACL host allocation")
+    with torch.npu.device(device_id):
+        try:
+            cpu_view = torch.empty(shape, dtype=dtype, device="cpu", pin_memory=True)
+            if not cpu_view.is_pinned():
+                raise RuntimeError("WeLM host-backed embedding storage must be pinned")
+            cpu_storage = cpu_view.untyped_storage()
+            host_base_ptr = int(cpu_storage.data_ptr())
+            host_ptr = int(cpu_view.data_ptr())
+            allocated_bytes = cpu_storage.nbytes()
+            # Register the page span covering the storage, then account for
+            # the tensor's offset when constructing its mapped NPU alias.
+            registration_ptr = host_base_ptr - host_base_ptr % _HOST_PAGE_SIZE
+            registered_bytes = _align_up(
+                host_base_ptr - registration_ptr + allocated_bytes
+            )
+            dev_base_ptr = _get_device_pointer(acl_module.rt, registration_ptr)
+            if not dev_base_ptr:
+                dev_base_ptr, ret = acl_module.rt.host_register(
+                    registration_ptr,
+                    registered_bytes,
+                    _ACL_HOST_REGISTER_MAPPED,
+                )
+                if int(ret) != 0 or not dev_base_ptr:
+                    # A mapping may already exist; only unregister mappings
+                    # successfully created by this allocation.
+                    dev_base_ptr = _get_device_pointer(acl_module.rt, registration_ptr)
+                    if not dev_base_ptr:
+                        _check_acl(ret, "acl.rt.host_register")
+                        raise RuntimeError(
+                            "acl.rt.host_register returned a null device pointer"
+                        )
+                else:
+                    owns_registration = True
+            dev_ptr = int(dev_base_ptr) + host_ptr - registration_ptr
 
-        dev_ptr, ret = acl_module.rt.host_register(
-            host_ptr,
-            tensor_bytes,
-            _ACL_HOST_REGISTER_MAPPED,
-        )
-        _check_acl(ret, "acl.rt.host_register")
-        dev_ptr = int(dev_ptr)
-        registered = True
+            npu_device = _npu_device(device_id)
+            npu_storage = _storage_from_pointer(dev_ptr, npu_device, tensor_bytes)
+            npu_view = _tensor_from_storage(npu_storage, shape, dtype, npu_device)
 
-        cpu_device = torch.device("cpu")
-        npu_device = _npu_device(device_id)
-        cpu_storage = _storage_from_pointer(host_ptr, cpu_device, tensor_bytes)
-        npu_storage = _storage_from_pointer(dev_ptr, npu_device, tensor_bytes)
-        cpu_view = _tensor_from_storage(cpu_storage, shape, dtype, cpu_device)
-        npu_view = _tensor_from_storage(npu_storage, shape, dtype, npu_device)
-
-        allocation = HostMappedNPUAllocation(
-            acl_module=acl_module,
-            host_base_ptr=host_base_ptr,
-            host_ptr=host_ptr,
-            dev_ptr=dev_ptr,
-            allocated_bytes=allocated_bytes,
-            tensor_bytes=tensor_bytes,
-            device_id=device_id,
-            cpu_storage=cpu_storage,
-            npu_storage=npu_storage,
-            cpu_view=cpu_view,
-            npu_view=npu_view,
-        )
-        return allocation
-    except Exception:
-        _best_effort_release_partial(
-            acl_module,
-            host_base_ptr,
-            host_ptr,
-            registered,
-        )
-        raise
+            return HostMappedNPUAllocation(
+                acl_module=acl_module,
+                host_base_ptr=host_base_ptr,
+                host_ptr=host_ptr,
+                registration_ptr=registration_ptr,
+                registered_bytes=registered_bytes,
+                owns_registration=owns_registration,
+                dev_ptr=dev_ptr,
+                allocated_bytes=allocated_bytes,
+                tensor_bytes=tensor_bytes,
+                device_id=device_id,
+                cpu_storage=cpu_storage,
+                npu_storage=npu_storage,
+                cpu_view=cpu_view,
+                npu_view=npu_view,
+            )
+        except Exception:
+            _best_effort_release_partial(
+                acl_module,
+                cpu_view,
+                registration_ptr,
+                owns_registration,
+            )
+            raise
 
 
 def _probe_host_mapped_embedding(dtype: torch.dtype, device_id: int) -> None:
@@ -283,7 +312,7 @@ def _probe_host_mapped_embedding(dtype: torch.dtype, device_id: int) -> None:
             )
         if allocation.cpu_view.data_ptr() != allocation.host_ptr:
             raise RuntimeError(
-                "the external CPU tensor does not retain the ACL host pointer"
+                "the CPU tensor does not retain the pinned host pointer"
             )
     except Exception as exc:
         probe_error = exc
@@ -339,7 +368,7 @@ def allocate_host_mapped_npu_tensor(
     ensure_host_mapped_embedding_supported(dtype, int(device_id))
     allocation = _allocate_without_probe(shape, dtype, int(device_id))
     logger.info(
-        "Allocated NPU host-backed embedding: device=npu:%d shape=%s "
+        "Allocated PyTorch-pinned NPU host-backed embedding: device=npu:%d shape=%s "
         "dtype=%s tensor_bytes=%d host_ptr=%#x dev_ptr=%#x",
         int(device_id),
         tuple(int(dim) for dim in shape),
