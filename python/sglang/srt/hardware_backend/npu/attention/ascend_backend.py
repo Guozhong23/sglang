@@ -151,6 +151,10 @@ class ForwardMetadata:
     welm_flash_seqused_kv: Optional[torch.Tensor] = None
     welm_flash_max_seqlen_q: int = -1
 
+    # Producer contract, fixed for a captured graph: one Q per live request,
+    # and used KV ends at that Q. Prefill/mirror/speculation never set this.
+    welm_flash_ordinary_decode: bool = False
+
     # Fixed at capture time: replay must use the same metadata preparation path.
     welm_decode_metadata_in_graph: bool = False
 
@@ -479,7 +483,41 @@ class AscendAttnBackend(AttentionBackend):
             and not model_runner.is_draft_worker
             and not self.is_dllm_model
         )
+        self._init_welm_full_decode_no_mask(model_runner)
         self._init_welm_static_decode_qkv(model_runner)
+
+    def _init_welm_full_decode_no_mask(self, model_runner: ModelRunner) -> None:
+        """Choose the opt-in policy once, before any Decode graph capture.
+
+        Draft/MTP backends can rewrite their inner mode to DECODE, so mode
+        checks alone are insufficient. No device values enter this decision.
+        """
+        requested = get_bool_env_var(
+            "WELM_NPU_FLASH_ATTN_FULL_DECODE_NO_MASK", "False"
+        )
+        eligible = (
+            self.use_welm_flash_attn
+            and model_runner.spec_algorithm.is_none()
+            and not model_runner.is_draft_worker
+            and "WeLMV4MoeForCausalLMNextN"
+            not in (model_runner.model_config.hf_config.architectures or [])
+            and not self.is_dllm_model
+            and not self.use_mla
+            and self.model_dtype == torch.bfloat16
+            and self.attn_cp_size == 1
+        )
+        self.use_welm_flash_full_decode_no_mask = bool(
+            requested
+            and eligible
+            and "950DT" in torch.npu.get_device_name(self.device)
+        )
+        if self.is_welm_v4:
+            logger.info(
+                "WeLM FlashAttn WELM_NPU_FLASH_ATTN_FULL_DECODE_NO_MASK: "
+                "requested=%s effective=%s (ordinary Full Decode only)",
+                requested,
+                self.use_welm_flash_full_decode_no_mask,
+            )
 
     def _init_welm_static_decode_qkv(self, model_runner: ModelRunner) -> None:
         """Gate BF16 fusion and the private Decode slot ABI before capture.
@@ -662,6 +700,12 @@ class AscendAttnBackend(AttentionBackend):
         metadata = self.forward_metadata
         bs = forward_batch.seq_lens.shape[0]
         mode = forward_batch.forward_mode
+        metadata.welm_flash_ordinary_decode = (
+            getattr(self, "use_welm_flash_full_decode_no_mask", False)
+            and mode == ForwardMode.DECODE
+            and forward_batch.spec_info is None
+            and not getattr(forward_batch, "is_extend_in_batch", False)
+        )
         if mode.is_target_verify() or mode.is_decode_or_idle():
             width = self.speculative_num_draft_tokens if mode.is_target_verify() else 1
             q_lens_cpu = torch.full((bs,), width, dtype=torch.int32, device="cpu")
@@ -883,9 +927,18 @@ class AscendAttnBackend(AttentionBackend):
             else metadata.block_tables
         )
         is_swa = self._has_layerwise_sliding_window(layer)
+        full_decode_no_mask = (
+            getattr(self, "use_welm_flash_full_decode_no_mask", False)
+            and getattr(metadata, "welm_flash_ordinary_decode", False)
+            and not mirror_prefill
+            and not is_swa
+        )
         # The metadata and attention calls must agree on every scheduling
         # attribute. Physical offsets cover all graph rows; used lengths can
         # be zero for padding, whose output is initialized by FlashAttn itself.
+        # This also applies to mode 0: CANN must honor the non-None seqused
+        # inputs, skip zero-length requests, and clear all physical Q rows.
+        # IDLE reuses the captured Decode graph; it does NOT switch to mode 3.
         common = dict(
             cu_seqlens_q=cu_q,
             cu_seqlens_kv=None,
@@ -893,7 +946,7 @@ class AscendAttnBackend(AttentionBackend):
             seqused_kv=kv_lens,
             max_seqlen_q=max_q,
             max_seqlen_kv=-1,
-            mask_mode=4 if is_swa else 3,
+            mask_mode=4 if is_swa else (0 if full_decode_no_mask else 3),
             win_left=layer.sliding_window_size if is_swa else -1,
             win_right=0 if is_swa else -1,
             layout_q="TND",
@@ -959,7 +1012,7 @@ class AscendAttnBackend(AttentionBackend):
             value,
             block_table=block_table,
             sinks=sinks.float() if sinks is not None else None,
-            attn_mask=self.welm_flash_attn_mask,
+            attn_mask=None if full_decode_no_mask else self.welm_flash_attn_mask,
             metadata=schedule,
             softmax_scale=layer.scaling,
             return_softmax_lse=False,
@@ -1598,6 +1651,10 @@ class AscendAttnBackend(AttentionBackend):
                     and not forward_batch.is_extend_in_batch
                 ),
             )
+            # Establish this once from the capture context. Replay may carry
+            # actual_forward_mode=IDLE and never reruns attention's Python.
+            if forward_batch.spec_info is not None or forward_batch.is_extend_in_batch:
+                self.graph_metadata[bs].welm_flash_ordinary_decode = False
         metadata = self.graph_metadata[bs]
         if metadata.welm_decode_metadata_in_graph:
             # The graph reads the registry inputs captured by run_once, not the
@@ -1928,7 +1985,11 @@ class AscendAttnBackend(AttentionBackend):
     ) -> ForwardMetadata:
         """Create and store the per-bs ForwardMetadata for CUDA graph capture."""
         metadata = ForwardMetadata(
-            welm_decode_metadata_in_graph=welm_decode_metadata_in_graph
+            welm_decode_metadata_in_graph=welm_decode_metadata_in_graph,
+            welm_flash_ordinary_decode=(
+                getattr(self, "use_welm_flash_full_decode_no_mask", False)
+                and forward_mode == ForwardMode.DECODE
+            ),
         )
         metadata.block_tables = self.graph_metadata["block_tables"][:bs, :]
         if self.is_hybrid_swa:

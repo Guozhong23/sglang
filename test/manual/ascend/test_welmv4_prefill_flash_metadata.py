@@ -19,6 +19,10 @@ def tensor(values, *, dtype=np.int32, **kwargs):
     return Tensor(np.array(values, dtype=dtype))
 
 
+def array(value):
+    return value.data if isinstance(value, Tensor) else value
+
+
 TORCH = types.SimpleNamespace(
     int32=np.int32, int64=np.int64,
     tensor=tensor,
@@ -28,6 +32,8 @@ TORCH = types.SimpleNamespace(
     zeros_like=lambda x: Tensor(np.zeros_like(x.data)),
     arange=lambda n, *, dtype=np.int32, **kw: Tensor(np.arange(n, dtype=dtype)),
     cat=lambda xs: Tensor(np.concatenate([x.data for x in xs])),
+    cumsum=lambda x, dim: Tensor(np.cumsum(x.data, axis=dim)),
+    where=lambda condition, x, y: Tensor(np.where(condition.data, array(x), array(y))),
 )
 
 
@@ -64,9 +70,12 @@ def make_backend(hybrid=True):
         calls.append(("flash", q.shape[0], kw)) or q.clone(), None
     )
     for name in ("create_welm_prefill_graph_metadata", "prepare_welm_prefill_graph_metadata",
-                 "write_welm_prefill_graph_kv", "_forward_welm_flash_attention"):
+                 "write_welm_prefill_graph_kv", "_forward_welm_flash_attention",
+                 "prepare_welm_prefill_graph_metadata_device",
+                 "_prepare_welm_graph_page_tables_device"):
         fn = load_method(path, "AscendAttnBackend", name,
-                         {"torch": TORCH, "torch_npu": npu, "ForwardMetadata": metadata})
+                         {"torch": TORCH, "torch_npu": npu, "ForwardMetadata": metadata,
+                          "OP_DIAGNOSTICS_ENABLED": False})
         setattr(backend, name, types.MethodType(fn, backend))
     return backend, calls, writes
 
@@ -182,6 +191,19 @@ class TestFlashMetadata(unittest.TestCase):
         mirror_bs = 4 if pad_mirror else 2
         adapter.backend, adapter.device, adapter.prune = backend, "cpu", True
         adapter.max_requests, adapter.max_tokens = 4, 16
+        adapter.request_inputs = {
+            name: tensor(np.zeros(4))
+            for name in ("extend_seq_lens", "req_pool_indices", "seq_lens")
+        }
+        adapter.token_indices = tensor(np.arange(16))
+        adapter.page_starts = tensor(np.arange(0, 256, 64)[None, :])
+        adapter.page_in_bounds = tensor([[True] * 4], dtype=bool)
+        # Request row zero is reserved for padding in the device producer.
+        backend.req_to_token = tensor(np.arange(5 * 256).reshape(5, 256))
+        backend.full_to_swa_index_mapping = tensor(np.arange(5 * 256) + 128)
+        adapter.runner = types.SimpleNamespace(
+            model_runner=types.SimpleNamespace(welm_graph_read_done_enabled=False)
+        )
         adapter.flash_inputs = backend.create_welm_prefill_graph_metadata(4)
         adapter.flash_metadata, adapter.rope_tiles, adapter._capture_templates = {}, {}, {}
         adapter.oe_ids = tensor(np.zeros((0, 16)))
@@ -190,7 +212,13 @@ class TestFlashMetadata(unittest.TestCase):
         adapter.swa_write_locs = tensor(np.zeros(16))
         adapter.local_valid_rows = tensor([0])
         adapter.tail_indices = tensor(np.zeros(4))
-        with patch.dict(ADAPTER, torch=TORCH):
+        with patch.dict(ADAPTER, torch=TORCH), patch.multiple(
+            Tensor,
+            __lt__=lambda self, other: Tensor(self.data < array(other)),
+            __ge__=lambda self, other: Tensor(self.data >= array(other)),
+            __and__=lambda self, other: Tensor(self.data & array(other)),
+            create=True,
+        ):
             for phase, capacity, lengths in (("prompt", 16, [16]), ("prompt", 8, [8]),
                                               ("mirror", 16, [16 // mirror_bs] * mirror_bs)):
                 adapter.capture_phase = phase
@@ -226,16 +254,34 @@ class TestFlashMetadata(unittest.TestCase):
                 cases += [(8, [1, 1, 1, 1], [63, 64, 65, 200]),
                           (8, [1], [65]), (16, [7, 1, 1], [133, 201, 64])]
             for t, lengths, kv_lengths in cases:
-                live = batch(lengths, kv_lengths)
+                live = batch(lengths, kv_lengths, rows=list(range(1, len(lengths) + 1)))
                 real = sum(lengths)
                 live.out_cache_loc = tensor(np.arange(real) + 200)
                 live.ngram_embedding_info = None
                 live.global_num_tokens_cpu = [t]
                 static = copy.copy(live)
+                static.out_cache_loc = tensor(
+                    list(range(200, 200 + real)) + [0] * (t - real)
+                )
                 static.positions = tensor(np.arange(t))
                 static.num_token_non_padded = None
-                adapter.prepare_replay(live, static, t)
+                # The registry loads fixed-address request inputs before the
+                # host preparation; graph execution then produces metadata.
+                for name, target in adapter.request_inputs.items():
+                    target[:live.batch_size].copy_(getattr(live, name))
+                adapter.prepare_replay(live, static, t, raw_num_tokens=real)
+                adapter._prepare_prompt_metadata_device(static)
                 self.assertIs(adapter.current_flash_metadata, adapter.flash_metadata[adapter.key(t)])
+                expected_pages = np.zeros((4, 4), dtype=np.int32)
+                expected_swa = expected_pages.copy()
+                for row, kv_len in enumerate(kv_lengths):
+                    pages = (kv_len + 63) // 64
+                    expected_pages[row, :pages] = (row + 1) * 4 + np.arange(pages)
+                    expected_swa[row, :pages] = expected_pages[row, :pages] + 2
+                np.testing.assert_array_equal(adapter.flash_inputs.block_tables.data,
+                                              expected_pages)
+                np.testing.assert_array_equal(adapter.flash_inputs.block_tables_swa.data,
+                                              expected_swa)
                 np.testing.assert_array_equal(adapter.full_write_locs.data[:t],
                                               list(range(200, 200+real)) + [-1]*(t-real))
                 np.testing.assert_array_equal(adapter.swa_write_locs.data[:t],

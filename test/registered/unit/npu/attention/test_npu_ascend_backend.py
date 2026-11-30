@@ -494,6 +494,7 @@ class TestForwardMetadata(unittest.TestCase):
         metadata = ForwardMetadata()
         non_none_defaults = {
             "welm_flash_max_seqlen_q": -1,
+            "welm_flash_ordinary_decode": False,
             "welm_decode_metadata_in_graph": False,
             "welm_flash_schedules": {},
         }
@@ -550,6 +551,7 @@ class TestForwardMetadata(unittest.TestCase):
             "welm_flash_seqused_q",
             "welm_flash_seqused_kv",
             "welm_flash_max_seqlen_q",
+            "welm_flash_ordinary_decode",
             "welm_decode_metadata_in_graph",
             "welm_flash_schedules",
             "welm_flash_mirror_q_lengths",
