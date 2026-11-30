@@ -4292,8 +4292,15 @@ class AscendAttnBackend(AttentionBackend):
             v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
 
             if self.use_welm_flash_attn:
+                # Whole-decoder compilation uses this path; the callback also
+                # owns gate/OProj and must not be dropped here.
                 return self._forward_welm_flash_attention(
-                    q, k_cache, v_cache, layer, sinks
+                    q,
+                    k_cache,
+                    v_cache,
+                    layer,
+                    sinks,
+                    welm_flash_executor=welm_flash_executor,
                 )
 
             if sinks is not None or (
