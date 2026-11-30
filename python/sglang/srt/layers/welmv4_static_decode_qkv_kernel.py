@@ -536,7 +536,7 @@ class FusedQkvProjNormRopeCacheTP1Kernel:
                     dst = tile_slice(gm_q, (pair_m, HEAD_DIM), (pair, u))
                     mem_copy(dst, out_ch.next_read()[:cur_tokens, None])
                 else:
-                    if const_expr(not self.q_only):
+                    if const_expr(not self.q_only and not self.mirror_consumer):
                         if u < self.unit_v:
                             h = u - self.q_heads
                             self._norm_rope_k(
