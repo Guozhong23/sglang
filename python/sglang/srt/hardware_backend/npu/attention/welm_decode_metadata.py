@@ -58,25 +58,33 @@ def _welm_decode_metadata_kernel(
                 tl.store(swa_pages + row * PAGES + page,
                          _page_id(mapped, PAGE_SIZE), mask=page < PAGES)
         else:
+            # Keep slot locals distinct from page locals: Triton merges names
+            # across this runtime branch, including unused scalar/vector pairs.
             token = (task - page_tasks) * BLOCK + lanes
             valid_token = token < BATCH * WIDTH
-            row = token // WIDTH
-            length = tl.load(lengths + row, mask=valid_token, other=0)
+            slot_row = token // WIDTH
+            slot_length = tl.load(lengths + slot_row, mask=valid_token, other=0)
             supplied = token < INPUT_SLOTS
-            full = tl.load(slots + token, mask=supplied, other=0)
-            tl.store(full_slots + token, full, mask=valid_token)
+            slot_full = tl.load(slots + token, mask=supplied, other=0)
+            tl.store(full_slots + token, slot_full, mask=valid_token)
             if HAS_SWA:
-                valid_swa = supplied & ((DELTA > 0) | (length > 0))
-                mapped = tl.load(swa_map + full,
-                                 mask=valid_swa & (full >= 0), other=0)
-                mapped = tl.where(valid_swa & (full < 0), full, mapped)
-                tl.store(swa_slots + token, mapped, mask=valid_token)
+                valid_swa = supplied & ((DELTA > 0) | (slot_length > 0))
+                slot_mapped = tl.load(
+                    swa_map + slot_full, mask=valid_swa & (slot_full >= 0), other=0
+                )
+                slot_mapped = tl.where(
+                    valid_swa & (slot_full < 0), slot_full, slot_mapped
+                )
+                tl.store(swa_slots + token, slot_mapped, mask=valid_token)
             # Only the first token in each fixed-width group owns its lengths.
-            first = valid_token & (token == row * WIDTH)
-            tl.store(used_q + row, tl.where(length > 0, WIDTH, 0), mask=first)
-            tl.store(used_kv + row, tl.where(length > 0, length + DELTA, 0), mask=first)
+            first = valid_token & (token == slot_row * WIDTH)
+            tl.store(used_q + slot_row, tl.where(slot_length > 0, WIDTH, 0), mask=first)
+            tl.store(
+                used_kv + slot_row,
+                tl.where(slot_length > 0, slot_length + DELTA, 0), mask=first,
+            )
             if HAS_ATTENTION_LENGTHS:
-                tl.store(attention_lengths + row, length + DELTA, mask=first)
+                tl.store(attention_lengths + slot_row, slot_length + DELTA, mask=first)
 
 
 def prepare_welm_decode_metadata(
