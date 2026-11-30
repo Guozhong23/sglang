@@ -340,12 +340,29 @@ def mmq_style_norm_after_attn(
     return_fp32_out: bool = True,
     npu_native_weights: Optional[tuple[torch.Tensor, torch.Tensor]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-    assert hidden_states.dim() == 2
-    assert residual.dim() == 2
-    assert hidden_states.shape == residual.shape
     if npu_native_weights is not None:
         import torch_npu
 
+        # Avoid Dynamo's Python-assert jump rewriting in whole-model compilation.
+        # Keep the shape contract explicit; never allow the residual to broadcast.
+        torch._assert(
+            hidden_states.dim() == 2,
+            f"WeLM post-attention norm expects 2D hidden_states, got {hidden_states.dim()}D",
+        )
+        torch._assert(
+            residual.dim() == 2,
+            f"WeLM post-attention norm expects 2D residual, got {residual.dim()}D",
+        )
+        torch._assert(
+            hidden_states.shape[0] == residual.shape[0],
+            "WeLM post-attention norm row mismatch: "
+            f"hidden={hidden_states.shape[0]}, residual={residual.shape[0]}",
+        )
+        torch._assert(
+            hidden_states.shape[1] == residual.shape[1],
+            "WeLM post-attention norm hidden-size mismatch: "
+            f"hidden={hidden_states.shape[1]}, residual={residual.shape[1]}",
+        )
         # Whole-model Decode/Verify deliberately removes both intermediate
         # BF16 roundings. Keep the residual and optional router input in FP32.
         onorm_fp32, rnorm_fp32 = npu_native_weights
@@ -358,6 +375,9 @@ def mmq_style_norm_after_attn(
             residual_out,
             normalized_fp32 if return_fp32_out else None,
         )
+    assert hidden_states.dim() == 2
+    assert residual.dim() == 2
+    assert hidden_states.shape == residual.shape
     hidden_states = hidden_states.contiguous()
     residual = residual.contiguous()
     onorm_weight = onorm_weight.contiguous()
