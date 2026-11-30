@@ -59,6 +59,7 @@ def _welm_oe_lookup_kernel(
 
         # A branch owns contiguous 512-element rows. Keep the four branches
         # parallel at small BS instead of serializing all four table reads.
+        # Explicitly unwrap constexpr tuple arguments for older Triton frontends.
         for branch in tl.static_range(4):
             if task_branch == branch:
                 if FUSE_HASH:
@@ -72,15 +73,15 @@ def _welm_oe_lookup_kernel(
                     else:
                         packed = packed2
                     hashed = (packed * 2654435761).to(tl.uint32)
-                    index = _welmv4_u32_remainder(hashed, OE_VOCABS[branch]).to(tl.int32)
+                    index = _welmv4_u32_remainder(hashed, OE_VOCABS.value[branch]).to(tl.int32)
                 else:
                     index = tl.load(ids + branch * ROWS + row,
                                     mask=row_mask, other=0)
-                org_start = SHARDS[branch][0]
-                org_end = SHARDS[branch][1]
-                padding = SHARDS[branch][2]
-                added_start = SHARDS[branch][3]
-                added_end = SHARDS[branch][4]
+                org_start = SHARDS.value[branch][0]
+                org_end = SHARDS.value[branch][1]
+                padding = SHARDS.value[branch][2]
+                added_start = SHARDS.value[branch][3]
+                added_end = SHARDS.value[branch][4]
                 original = (index >= org_start) & (index < org_end)
                 added = (index >= added_start) & (index < added_end)
                 local = tl.where(original, index - org_start,
