@@ -13,6 +13,9 @@ from sglang.srt.environ import envs
 from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend import (
     AscendTorchNativeAttnBackend,
 )
+from sglang.srt.hardware_backend.npu.attention.cann_dense_flash_attn import (
+    CannDenseFlashAttention,
+)
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
 )
@@ -562,6 +565,21 @@ class AscendAttnBackend(AttentionBackend):
             self.dllm_block_size = self.dllm_config.block_size
 
         self.attn_cp_size = get_parallel().attn_cp_size
+        self.cann_dense_sinks = CannDenseFlashAttention(
+            self.device,
+            enabled=(
+                not self.use_fia
+                and not self.use_mla
+                and not self.use_quant_flash_attn
+                and not self.is_draft_worker
+                and model_runner.spec_algorithm.is_none()
+                and not self.enable_torch_compile
+                and not self.is_dllm_model
+                and self.attn_cp_size == 1
+                and self.dcp_size == 1
+                and self.kv_cache_dtype == torch.bfloat16
+            ),
+        )
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
@@ -2703,6 +2721,27 @@ class AscendAttnBackend(AttentionBackend):
                         )
 
                 else:
+                    dense_out = self.cann_dense_sinks.forward(
+                        q,
+                        k_cache,
+                        v_cache,
+                        sinks,
+                        block_tables,
+                        layer,
+                        forward_batch,
+                        self.forward_metadata,
+                        page_size=self.page_size,
+                        graph_mode=self.graph_mode,
+                        special=(
+                            slopes is not None
+                            or q_descale is not None
+                            or q_rope is not None
+                            or k_rope is not None
+                            or bool(kwargs)
+                        ),
+                    )
+                    if dense_out is not None:
+                        return dense_out
                     attn_out = attention_sinks_prefill(
                         q,
                         k_cache,
@@ -4530,6 +4569,27 @@ class AscendAttnBackend(AttentionBackend):
                     )
                     attn_out = attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
                 else:
+                    dense_out = self.cann_dense_sinks.forward(
+                        q,
+                        k_cache,
+                        v_cache,
+                        sinks,
+                        block_tables,
+                        layer,
+                        forward_batch,
+                        self.forward_metadata,
+                        page_size=self.page_size,
+                        graph_mode=self.graph_mode,
+                        special=(
+                            slopes is not None
+                            or q_rope is not None
+                            or k_rope is not None
+                            or return_softmax_lse
+                            or bool(kwargs)
+                        ),
+                    )
+                    if dense_out is not None:
+                        return dense_out
                     attn_out = attention_sinks(
                         q,
                         k_cache,
