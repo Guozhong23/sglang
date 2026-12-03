@@ -652,7 +652,8 @@ class Envs:
     # Only selected target Decode/Verify graph buckets use these regions.
     # Ignored for the target when --enable-torch-compile selects the whole decoder.
     WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ = EnvBool(False)
-    # 0: disabled; 1: routed GMM/SwiGLU/GMM; 2: Decode full MoE (950DT BF16 ops).
+    # 0: disabled; 1: routed GMM/SwiGLU/GMM; 2: target Decode/Verify full MoE
+    # (950DT BF16), with low-latency DeepEP, local-sort EP or pure MoE TP.
     WELM_NPU_SUPERKERNEL_MOE = EnvInt(0)
     SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT = EnvBool(False)
     SGLANG_NPU_USE_MULTI_STREAM = EnvBool(False)
