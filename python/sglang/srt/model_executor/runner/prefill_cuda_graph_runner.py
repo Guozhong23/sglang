@@ -127,6 +127,7 @@ from sglang.srt.utils.aiter import maybe_pre_warm_aiter_chip_info
 if TYPE_CHECKING:
     from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.model_executor.model_runner import ModelRunner
+    from sglang.srt.model_executor.runner.welm_prefill_graph import WelmDpReplaySpec
 
 logger = logging.getLogger(__name__)
 
@@ -1110,7 +1111,32 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
             return False
         return True
 
+    def _resolve_welm_dp_replay_spec(
+        self, forward_batch: ForwardBatch
+    ) -> Optional[WelmDpReplaySpec]:
+        adapter = self.welm_adapter
+        if adapter is None or not adapter.dp_enabled:
+            return None
+        return adapter.resolve_dp_replay_spec(
+            raw_rows=forward_batch.welm_dp_raw_rows_cpu,
+            request_rows=forward_batch.global_num_requests_cpu,
+            group_can_replay=forward_batch.can_run_dp_breakable_cuda_graph,
+            group_has_extend=forward_batch.is_extend_in_batch,
+            all_active_ordinary_prefill=(
+                forward_batch.welm_dp_all_active_ordinary_prefill
+            ),
+        )
+
     def can_run_graph(self, forward_batch: ForwardBatch) -> bool:
+        if self.welm_adapter is not None and self.welm_adapter.dp_enabled:
+            # The scheduler has voted on all rank-local requirements. Resolve
+            # common T/B capacities from the original DP counts, including idle
+            # ranks; repeating local bucket checks here can split the group.
+            spec = self._resolve_welm_dp_replay_spec(forward_batch)
+            if spec is None:
+                return False
+            self.welm_adapter.check_dp_forward_invariants(forward_batch, spec)
+            return True
         # DP check: group verdict from the schedule-time all-gather
         # (min-reduced votes; also requires every rank to hold tokens).
         if (
@@ -1449,12 +1475,26 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         if self.welm_adapter is not None:
             self.welm_adapter.after_capture(shape_key, forward_batch)
 
-    def load_batch(self, forward_batch: ForwardBatch, **kwargs) -> ForwardBatch:
+    def load_batch(
+        self,
+        forward_batch: ForwardBatch,
+        *,
+        dp_replay_spec: Optional[WelmDpReplaySpec] = None,
+        **kwargs,
+    ) -> ForwardBatch:
         """Pad, populate static buffers, and build the static_forward_batch
         the model code reads during replay.
         """
         num_tokens = len(forward_batch.input_ids)
-        static_num_tokens = self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        static_num_tokens = (
+            dp_replay_spec.prompt_capacity
+            if dp_replay_spec is not None
+            else self._pad_to_bucket(num_tokens, self.capture_num_tokens)
+        )
+        # Keep the full MLP-sync staging length for registry copies. The
+        # adapter separately masks real R rows and restores real B metadata.
+        if dp_replay_spec is not None and num_tokens > static_num_tokens:
+            raise RuntimeError("WeLM DP staging exceeds the common Prompt bucket")
         self.raw_num_tokens = num_tokens
 
         bs = forward_batch.batch_size
@@ -1651,6 +1691,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                 static_forward_batch,
                 static_num_tokens,
                 raw_num_tokens=num_tokens,
+                dp_replay_spec=dp_replay_spec,
             )
 
         return static_forward_batch
@@ -1662,6 +1703,8 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         static_num_tokens: int,
         raw_num_tokens: int,
         shape_key: ShapeKey,
+        *,
+        dp_replay_spec: Optional[WelmDpReplaySpec] = None,
         **kwargs,
     ):
         # BCG / Full: replay the captured body, run the LM head +
@@ -1688,9 +1731,21 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     )[: ie.shape[0]].copy_(ie)
             if self.welm_adapter is not None:
                 hs = self.welm_adapter.replay(
-                    shape_key, static_forward_batch, **kwargs
+                    shape_key,
+                    static_forward_batch,
+                    dp_replay_spec=dp_replay_spec,
+                    **kwargs,
                 )
-                if self.welm_adapter.pad_mirror:
+                if dp_replay_spec is not None:
+                    # The eager tail must see real rows even for FULL hidden
+                    # output, which does not otherwise prune token padding.
+                    rows = (
+                        dp_replay_spec.request_rows
+                        if self.welm_adapter.prune
+                        else dp_replay_spec.raw_rows
+                    )[self.welm_adapter.dp_rank]
+                    hs = _slice_output_rows(hs, rows)
+                elif self.welm_adapter.pad_mirror:
                     # Mirror produces Bcap rows, while the eager LM head and
                     # sampler must see only Breal. raw_num_tokens is R, not B.
                     hs = _slice_output_rows(hs, static_forward_batch.batch_size)
@@ -1700,9 +1755,9 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
 
         original_layer_forward = self.layer_model.forward
         self.layer_model.forward = replay_layer_forward
-        # For Full, run the eager tail against the raw user-facing batch so it
-        # uses real request metadata instead of padded slots. BCG has no
-        # request-slot padding, so static_forward_batch is already the serving batch.
+        # Full uses the live batch for eager-tail request metadata. BCG uses
+        # the replay batch; WeLM DP restores its real request metadata
+        # independently of the retained physical capture batches.
         tail_batch = forward_batch if full_path else static_forward_batch
         try:
             with self._prefill_forward_context(
@@ -1791,8 +1846,17 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
         self, forward_batch: ForwardBatch, **kwargs
     ) -> Union[LogitsProcessorOutput, PPProxyTensors, EmbeddingPoolerOutput]:
         self._validate_capture_hidden_mode(forward_batch)
+        dp_replay_spec = self._resolve_welm_dp_replay_spec(forward_batch)
+        if (
+            self.welm_adapter is not None
+            and self.welm_adapter.dp_enabled
+            and dp_replay_spec is None
+        ):
+            raise RuntimeError("WeLM DP graph eligibility changed before execute")
         with self.backend.replay_session():
-            static_forward_batch = self.load_batch(forward_batch, **kwargs)
+            static_forward_batch = self.load_batch(
+                forward_batch, dp_replay_spec=dp_replay_spec, **kwargs
+            )
             static_num_tokens = len(static_forward_batch.input_ids)
             raw_num_tokens = self.raw_num_tokens
             shape_key = self._shape_key(static_num_tokens, forward_batch)
@@ -1815,6 +1879,7 @@ class PrefillCudaGraphRunner(BaseCudaGraphRunner):
                     static_num_tokens,
                     raw_num_tokens,
                     shape_key,
+                    dp_replay_spec=dp_replay_spec,
                     **kwargs,
                 )
             else:

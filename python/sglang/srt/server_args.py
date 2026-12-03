@@ -5120,7 +5120,6 @@ class ServerArgs:
             if self.enable_mixed_chunk and not (
                 is_npu()
                 and os.environ.get("WELM_NPU_USE_FLASH_ATTN", "0") == "1"
-                and not self.enable_dp_attention
                 and self.pp_size == 1
                 and self._resolved().attn_cp_size == 1
                 and self.dcp_size == 1
@@ -5132,7 +5131,7 @@ class ServerArgs:
             ):
                 logger.warning(
                     "WeLMv4 mixed chunk requires native NPU Flash, BF16 model/KV, "
-                    "DP attention off, PP=CP=DCP=1, no quantization/LoRA or "
+                    "PP=CP=DCP=1, no quantization/LoRA or "
                     "speculative decoding. Disabling --enable-mixed-chunk."
                 )
                 self.enable_mixed_chunk = False
@@ -5168,7 +5167,6 @@ class ServerArgs:
             welm_bf16_breakable = (
                 is_npu()
                 and self.cuda_graph_config.prefill.backend == Backend.BREAKABLE
-                and not self.enable_dp_attention
                 and self._resolved().attn_cp_size == 1
                 and self.dcp_size == 1
                 and self.dtype in ("auto", "bfloat16")
@@ -5182,7 +5180,7 @@ class ServerArgs:
             ):
                 logger.warning(
                     "WeLMv4 prefill graph requires NPU breakable, BF16 compute/KV, "
-                    "DP attention off, CP=DCP=1, no LoRA and "
+                    "CP=DCP=1, no LoRA and "
                     "WELM_NPU_USE_FLASH_ATTN=1. Disabling this unsupported "
                     "prefill profile; decode graph settings are unchanged."
                 )

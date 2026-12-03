@@ -22,12 +22,18 @@ import copy
 import logging
 from bisect import bisect_left
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 import torch
 
 from sglang.srt.environ import envs
-from sglang.srt.model_executor.forward_batch_info import ForwardMode
+from sglang.srt.model_executor.forward_batch_info import (
+    DpPaddingMode,
+    ForwardMode,
+    WelmDpMoeRowLayout,
+    _welm_build_row_view,
+)
 from sglang.srt.model_executor.runner.shape_key import ShapeKey
 from sglang.srt.runtime_context import get_memory, get_parallel
 
@@ -40,6 +46,17 @@ logger = logging.getLogger(__name__)
 welm_normal_graph_scope: ContextVar[bool] = ContextVar(
     "welm_normal_graph_scope", default=False
 )
+
+
+@dataclass(frozen=True)
+class WelmDpReplaySpec:
+    """One synchronized serving round; never owns or rebinds graph tensors."""
+
+    raw_rows: tuple[int, ...]
+    request_rows: tuple[int, ...]
+    prompt_capacity: int
+    mirror_capacity: int | None
+    all_active_ordinary_prefill: bool
 
 
 def parse_capture_batch_sizes(value: str, max_bs: int) -> tuple[int, ...]:
@@ -84,7 +101,11 @@ def padded_flash_cu_seqlens(
 
 
 def padded_rope_tiles(
-    lengths: list[int], capacity: int, max_requests: int | None = None
+    lengths: list[int],
+    capacity: int,
+    max_requests: int | None = None,
+    *,
+    allow_empty: bool = False,
 ) -> list[int]:
     """Use the existing segmented kernel's masked zero-length tile contract.
 
@@ -92,7 +113,7 @@ def padded_rope_tiles(
     never at the one-past-end sentinel. Real tokens are rotated exactly once.
     No new kernel or valid-tile-count ABI is needed.
     """
-    if not lengths or any(length <= 0 for length in lengths):
+    if (not lengths and not allow_empty) or any(length <= 0 for length in lengths):
         raise ValueError("WeLM graph requests must each have at least one token")
     if sum(lengths) > capacity:
         raise ValueError("Request tokens exceed the WeLM graph capacity")
@@ -103,6 +124,8 @@ def padded_rope_tiles(
         offset += length
     # sum(ceil(E_i / 64)) <= ceil(Tcap / 64) + B - 1.
     max_requests = len(lengths) if max_requests is None else max_requests
+    if capacity <= 0 or max_requests <= 0:
+        raise ValueError("WeLM graph requires positive token/request capacity")
     if len(lengths) > max_requests:
         raise ValueError("Request count exceeds the fixed RoPE tile capacity")
     max_tiles = (capacity + 63) // 64 + max_requests - 1
@@ -154,19 +177,44 @@ class WelmPrefillGraphAdapter:
         self.device = runner.device
         args = runner.model_runner.server_args
         parallel = get_parallel()
+        self.dp_enabled = bool(parallel.enable_dp_attention)
+        self.dp_rank = 0
+        self.dp_size = 1
+        self.attn_tp_size = int(parallel.attn_tp_size)
+        self.prompt_sizes = tuple(runner.capture_num_tokens)
+        if self.dp_enabled:
+            from sglang.srt.model_executor.runner.prefill_cuda_graph_runner import (
+                _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR,
+            )
+            from sglang.srt.models.welmv4_dp_attention import (
+                WelmRunnerRole,
+                validate_welm_runner_plan,
+            )
+
+            plan = runner.model_runner.runner_parallel_plan
+            if plan is None or plan.role is not WelmRunnerRole.TARGET_DP:
+                raise ValueError("WeLM DP prefill graph requires a target DP runner plan")
+            validate_welm_runner_plan(plan, require_finalized=True)
+            self.dp_rank = plan.outer_target_dp_rank
+            self.dp_size = plan.outer_target_dp_size
+            self.attn_tp_size = plan.attn_tp_size
+            self.max_padding_factor = _MAX_PREFILL_CUDA_GRAPH_PADDING_FACTOR
+            if any(size % self.attn_tp_size for size in self.prompt_sizes):
+                raise ValueError(
+                    "WeLM DP Prompt graph buckets must be divisible by attention-TP"
+                )
         if (
             runner.model_runner.dtype != torch.bfloat16
             or runner.model_runner.kv_cache_dtype != torch.bfloat16
         ):
             raise ValueError("WeLM breakable prefill requires BF16 compute and KV cache")
         if (
-            parallel.enable_dp_attention
-            or parallel.pp_size != 1
+            parallel.pp_size != 1
             or parallel.attn_cp_size != 1
             or args.dcp_size != 1
         ):
             raise ValueError(
-                "WeLM breakable prefill requires DP attention off and PP=CP=DCP=1"
+                "WeLM breakable prefill requires PP=CP=DCP=1"
             )
         if not getattr(self.backend, "use_welm_flash_attn", False):
             raise ValueError("WeLM breakable prefill requires WELM_NPU_USE_FLASH_ATTN=1")
@@ -177,8 +225,8 @@ class WelmPrefillGraphAdapter:
         self.prune = bool(args.enable_kv_mirror)
         self.mixed_chunk = bool(args.enable_mixed_chunk)
         # Keep the validated exact-B path, including its capture topology,
-        # unchanged unless mixed chunk was explicitly enabled.
-        self.pad_mirror = self.prune and self.mixed_chunk
+        # unchanged for non-DP unless mixed chunk was explicitly enabled.
+        self.pad_mirror = self.prune and (self.mixed_chunk or self.dp_enabled)
         # Pure BF16 never enters the MXFP8 helpers and owns no AG workspace.
         # Keep strong references here for every captured bucket's lifetime;
         # capture_inputs also retains this adapter via the private batch.
@@ -258,6 +306,13 @@ class WelmPrefillGraphAdapter:
         )
         self.valid_rows = torch.zeros(self.max_tokens, dtype=torch.bool, device=self.device)
         self.local_valid_rows = torch.zeros(1, dtype=torch.int32, device=self.device)
+        # Scheduler-owned counts and generic MLP padding counts have different
+        # lifetimes/units. Only the forward stream writes this private snapshot.
+        self.dp_real_rows = (
+            torch.zeros((2, self.dp_size), dtype=torch.int32, device=self.device)
+            if self.dp_enabled
+            else None
+        )
         self.full_write_locs = torch.zeros(
             self.max_tokens, dtype=torch.int64, device=self.device
         )
@@ -335,6 +390,135 @@ class WelmPrefillGraphAdapter:
             self._warned.add(reason)
         return False
 
+    def can_vote_dp_prefill(
+        self,
+        *,
+        mode,
+        token_count,
+        batch_size,
+        seq_lens_cpu,
+        extend_lens_cpu,
+        prefix_lens_cpu,
+        oe_inputs_ready,
+    ) -> bool:
+        """Schedule-time vote, before OE binds the batch's history table.
+
+        All inputs are CPU metadata. Decode contributes E=1 only when mixed
+        chunk is enabled; the synchronized has-extend bit prevents an all-decode
+        round from entering prefill capture.
+        """
+        if mode is None or mode == ForwardMode.IDLE:
+            return True
+        if mode != ForwardMode.EXTEND and not (
+            self.mixed_chunk and mode in (ForwardMode.MIXED, ForwardMode.DECODE)
+        ):
+            return False
+        if token_count is None or not 0 < batch_size <= self.max_requests:
+            return False
+        if seq_lens_cpu is None or len(seq_lens_cpu) != batch_size:
+            return False
+        # This tensor is explicitly CPU-owned; no device scalar readback.
+        seq_lens = [int(length) for length in seq_lens_cpu]
+        if min(seq_lens) <= 0 or max(seq_lens) > self.backend.max_context_len:
+            return False
+        if mode == ForwardMode.DECODE:
+            extend_lens_cpu = [1] * batch_size
+            prefix_lens_cpu = [length - 1 for length in seq_lens]
+        if (
+            extend_lens_cpu is None
+            or prefix_lens_cpu is None
+            or len(extend_lens_cpu) != batch_size
+            or len(prefix_lens_cpu) != batch_size
+            or any(length <= 0 for length in extend_lens_cpu)
+            or any(length < 0 for length in prefix_lens_cpu)
+            or sum(extend_lens_cpu) != token_count
+        ):
+            return False
+        aligned_rows = (
+            (token_count + self.attn_tp_size - 1)
+            // self.attn_tp_size
+            * self.attn_tp_size
+        )
+        if aligned_rows > self.prompt_sizes[-1]:
+            return False
+        if self.model.oe_grams and not oe_inputs_ready:
+            return False
+        return not (self.prune and self.model.layers_to_capture)
+
+    def resolve_dp_replay_spec(
+        self,
+        *,
+        raw_rows,
+        request_rows,
+        group_can_replay,
+        group_has_extend,
+        all_active_ordinary_prefill,
+    ) -> WelmDpReplaySpec | None:
+        """Choose both graphs from synchronized, unpadded counts only."""
+        if not group_can_replay or not group_has_extend:
+            return None
+        if raw_rows is None or request_rows is None:
+            return None
+        rows = tuple(int(value) for value in raw_rows)
+        requests = tuple(int(value) for value in request_rows)
+        if len(rows) != self.dp_size or len(requests) != self.dp_size:
+            raise RuntimeError("WeLM DP graph counts do not cover the runner DP domain")
+        if any(r < b or b < 0 or (r == 0) != (b == 0) for r, b in zip(rows, requests)):
+            raise RuntimeError("WeLM DP graph received invalid token/request counts")
+        max_rows = max(rows)
+        if max_rows == 0 or max(requests) > self.max_requests:
+            return None
+        if not self.mixed_chunk and not all_active_ordinary_prefill:
+            return None
+        required = (
+            (max_rows + self.attn_tp_size - 1)
+            // self.attn_tp_size
+            * self.attn_tp_size
+        )
+        index = bisect_left(self.prompt_sizes, required)
+        if index == len(self.prompt_sizes):
+            return None
+        capacity = self.prompt_sizes[index]
+        if capacity > max_rows * self.max_padding_factor:
+            return None
+        mirror_key = self.select_mirror_key(max(requests)) if self.prune else None
+        if self.key(capacity) not in self.capture_keys or (
+            self.prune and mirror_key not in self.capture_keys
+        ):
+            return None
+        return WelmDpReplaySpec(
+            raw_rows=rows,
+            request_rows=requests,
+            prompt_capacity=capacity,
+            mirror_capacity=mirror_key.size if mirror_key is not None else None,
+            all_active_ordinary_prefill=bool(all_active_ordinary_prefill),
+        )
+
+    def check_dp_forward_invariants(
+        self, batch: ForwardBatch, spec: WelmDpReplaySpec
+    ) -> None:
+        """A post-vote contract failure must never cause rank-local eager."""
+        real_rows = spec.raw_rows[self.dp_rank]
+        real_bs = spec.request_rows[self.dp_rank]
+        if (
+            batch.forward_mode not in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            or batch.enable_kv_mirror != self.prune
+            or not real_rows <= len(batch.input_ids) <= spec.prompt_capacity
+            or real_bs > batch.batch_size
+        ):
+            raise RuntimeError("WeLM DP graph serving geometry changed after admission")
+        if real_bs:
+            lengths = batch.extend_seq_lens_cpu
+            if (
+                lengths is None
+                or len(lengths) < real_bs
+                or any(length <= 0 for length in lengths[:real_bs])
+                or sum(lengths[:real_bs]) != real_rows
+            ):
+                raise RuntimeError("WeLM DP graph request lengths changed after admission")
+            if self.model.oe_grams and batch.ngram_embedding_info is None:
+                raise RuntimeError("WeLM DP graph is missing prepared OE history")
+
     def can_run(self, batch: ForwardBatch, capacity: int) -> bool:
         if batch.forward_mode != ForwardMode.EXTEND and not (
             self.mixed_chunk and batch.forward_mode == ForwardMode.MIXED
@@ -386,6 +570,29 @@ class WelmPrefillGraphAdapter:
 
     def prepare_capture(self, batch: ForwardBatch, capacity: int):
         self._bind(batch, capacity)
+        if self.dp_enabled:
+            mirror = batch.welm_prefill_graph_phase == "mirror"
+            physical_rows = batch.batch_size if mirror else capacity
+            phase_counts = self.dp_real_rows[int(mirror)]
+            # Dummy values are initialized OUTSIDE capture. The recorded graph
+            # reads live GPU counts; CPU "real" fields only fix its geometry.
+            self.dp_real_rows[0].fill_(capacity)
+            self.dp_real_rows[1].fill_(batch.batch_size)
+            row_view = _welm_build_row_view(
+                real_rows_cpu=[physical_rows] * self.dp_size,
+                slot_rows_cpu=[physical_rows] * self.dp_size,
+                local_dp_rank=self.dp_rank,
+                device=self.device,
+                padding_mode=DpPaddingMode.MAX_LEN,
+                real_rows_gpu=phase_counts,
+                borrow_real_rows_gpu=True,
+            )
+            batch.welm_dp_moe_row_layout = WelmDpMoeRowLayout(
+                current=row_view, request=row_view if mirror else None
+            )
+            batch.is_extend_in_batch = True
+            batch.welm_dp_all_active_ordinary_prefill = True
+            batch.num_token_non_padded_cpu = physical_rows
         self._prepare_mirror_requests(batch.batch_size)
         # Capture is startup-only. Page zero is the existing reserved dummy
         # page; all real request/cache allocations remain outside this adapter.
@@ -467,7 +674,10 @@ class WelmPrefillGraphAdapter:
 
     def _prepare_tiles(self, batch: ForwardBatch, capacity: int):
         values = padded_rope_tiles(
-            batch.extend_seq_lens_cpu, capacity, self.max_requests
+            batch.extend_seq_lens_cpu,
+            capacity,
+            self.max_requests,
+            allow_empty=self.dp_enabled,
         )
         key = capacity
         if key not in self.rope_tiles:
@@ -567,7 +777,15 @@ class WelmPrefillGraphAdapter:
         # the SAME scalar with B, so replay must restore it from a separate,
         # live input rather than capturing a constant fill(Tcap).
         if batch.num_token_non_padded is not None:
-            batch.num_token_non_padded.copy_(self.local_valid_rows)
+            local_rows = (
+                self.dp_real_rows[
+                    int(batch.welm_prefill_graph_phase == "mirror"),
+                    self.dp_rank : self.dp_rank + 1,
+                ]
+                if self.dp_enabled
+                else self.local_valid_rows
+            )
+            batch.num_token_non_padded.copy_(local_rows)
         if batch.global_num_tokens_gpu is not None and global_rows is not None:
             batch.global_num_tokens_gpu.fill_(global_rows[0])
         # Mirror consumes the metadata produced by Prompt; never overwrite it
@@ -596,26 +814,80 @@ class WelmPrefillGraphAdapter:
         capacity: int,
         *,
         raw_num_tokens: int,
+        dp_replay_spec: WelmDpReplaySpec | None = None,
     ):
         self._bind(static, capacity)
-        self._prepare_mirror_requests(live.batch_size)
         static.welm_prefill_graph_phase = "prompt"
         static.ngram_embedding_info = live.ngram_embedding_info
         static.global_num_tokens_cpu = copy.copy(live.global_num_tokens_cpu)
         static.welmv4_npu_deepep_scattered = False
         static.welmv4_npu_deepep_full_mirror = False
-        real_rows = sum(live.extend_seq_lens_cpu)
-        self._reset_request_padding(live.batch_size)
+        if dp_replay_spec is not None:
+            real_rows = dp_replay_spec.raw_rows[self.dp_rank]
+            real_bs = dp_replay_spec.request_rows[self.dp_rank]
+            # Fresh pinned staging stays immutable while its async H2D is in
+            # flight. The next forward-stream copy follows BOTH graph replays.
+            counts = torch.tensor(
+                [dp_replay_spec.raw_rows, dp_replay_spec.request_rows],
+                dtype=torch.int32,
+                device="cpu",
+                pin_memory=True,
+            )
+            self.dp_real_rows.copy_(counts, non_blocking=True)
+            if self.prune:
+                # Mirror logits consume one hidden row per request. The live
+                # logprob counts may include prompt rows that Mirror discards;
+                # using them for the eager DP LM-head gather would overrun B.
+                static.global_num_tokens_for_logprob_cpu = list(
+                    dp_replay_spec.request_rows
+                )
+                static.global_num_tokens_for_logprob_gpu = self.dp_real_rows[1]
+            # This per-call batch drives the eager LM head, not captured model
+            # control flow. Undo collective-only requests, especially idle B=1.
+            static.batch_size = real_bs
+            static.extend_num_tokens = real_rows
+            static.num_token_non_padded_cpu = real_rows
+            for name in (
+                "req_pool_indices",
+                "seq_lens",
+                "orig_seq_lens",
+                "seq_lens_cpu",
+                "extend_seq_lens",
+                "extend_prefix_lens",
+                "extend_start_loc",
+                "extend_seq_lens_cpu",
+                "extend_prefix_lens_cpu",
+                "extend_logprob_start_lens_cpu",
+                "top_logprobs_nums",
+                "token_ids_logprobs",
+            ):
+                value = getattr(live, name)
+                setattr(static, name, value[:real_bs] if value is not None else None)
+            static.seq_lens_sum = int(sum(static.seq_lens_cpu))
+            if static.ngram_embedding_info is not None:
+                static.ngram_embedding_info = static.ngram_embedding_info.slice(real_bs)
+            # The OE helper clips by the batch's CPU valid-token count. The
+            # generic live scalar may already be divided by attention-TP.
+            hash_batch = static
+        else:
+            real_rows = sum(live.extend_seq_lens_cpu)
+            real_bs = live.batch_size
+            hash_batch = live
+        self._prepare_mirror_requests(real_bs)
+        self._reset_request_padding(real_bs)
         self.oe_ids[:, real_rows:capacity].zero_()
-        if self.model.oe_grams:
-            ids = self.model._compute_oe_hashed_ids(live.input_ids[:real_rows], live)
+        if self.model.oe_grams and real_rows:
+            ids = self.model._compute_oe_hashed_ids(
+                live.input_ids[:real_rows], hash_batch
+            )
             if ids is None or ids.shape != (len(self.model.oe_grams), real_rows):
                 raise RuntimeError("WeLM prepared OE IDs do not match the real request rows")
             self.oe_ids[:, :real_rows].copy_(ids)
-        if static.num_token_non_padded is not None:
-            self.local_valid_rows.copy_(static.num_token_non_padded)
-        else:
-            self.local_valid_rows.fill_(real_rows)
+        if dp_replay_spec is None:
+            if static.num_token_non_padded is not None:
+                self.local_valid_rows.copy_(static.num_token_non_padded)
+            else:
+                self.local_valid_rows.fill_(real_rows)
         self.current_flash_metadata = self.flash_metadata[self.key(capacity)]
         self._prepare_tiles(static, capacity)
         # Arbitrary-position fused QKV may load padded positions as well.
@@ -709,7 +981,7 @@ class WelmPrefillGraphAdapter:
         # describe that work, not the serving batch's Breal. Never mutate the
         # live batch to Bcap. Output is trimmed before the eager LM head.
         bs = batch.batch_size
-        if self.ep:
+        if self.ep and not self.dp_enabled:
             self.model.layers[self.first_mirror]._update_pure_tp_kv_mirror_full_metadata(
                 batch, mirror_num_real_rows=bs
             )
@@ -720,8 +992,15 @@ class WelmPrefillGraphAdapter:
             self.mirror_positions[:bs],
         )
 
-    def replay(self, key, batch, **kwargs):
-        mirror_key = self.select_mirror_key(batch.batch_size) if self.prune else None
+    def replay(
+        self, key, batch, *, dp_replay_spec: WelmDpReplaySpec | None = None, **kwargs
+    ):
+        if dp_replay_spec is not None:
+            mirror_key = (
+                self.mirror_key(dp_replay_spec.mirror_capacity) if self.prune else None
+            )
+        else:
+            mirror_key = self.select_mirror_key(batch.batch_size) if self.prune else None
         # Both checks precede either replay. Never run a mixed eager/graph body.
         if key not in self.capture_keys or (
             self.prune and mirror_key not in self.capture_keys
@@ -744,7 +1023,12 @@ class WelmPrefillGraphAdapter:
             # Offload copies ordered behind the scheduler also need KV writes
             # to finish, so preserve upstream's whole-forward protection.
             memory = get_memory()
-            if batch.forward_mode == ForwardMode.EXTEND and not (
+            ordinary_round = (
+                dp_replay_spec.all_active_ordinary_prefill
+                if dp_replay_spec is not None
+                else batch.forward_mode == ForwardMode.EXTEND
+            )
+            if ordinary_round and not (
                 memory.enable_hierarchical_cache
                 or memory.hicache_storage_backend is not None
                 or memory.enable_lmcache
