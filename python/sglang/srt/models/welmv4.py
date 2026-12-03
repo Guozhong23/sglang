@@ -6246,7 +6246,13 @@ class WeLMV4MoeForCausalLM(nn.Module):
             return
         # The CLI selects the entire decoder. Old region switches do not select
         # kernels or scopes in this mode, even when static/SK are disabled.
-        flash_enabled = whole_model or envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
+        flash_mode = 1 if whole_model else envs.WELM_NPU_SUPERKERNEL_ATTN.get()
+        if flash_mode not in (0, 1):
+            raise ValueError(
+                "WELM_NPU_SUPERKERNEL_ATTN supports 0 or 1 on this baseline; "
+                "mode 2 requires the fused QKV SuperKernel adaptation"
+            )
+        flash_enabled = flash_mode == 1
         ffn_mode = 2 if whole_model else envs.WELM_NPU_SUPERKERNEL_MOE.get()
         if ffn_mode not in (0, 1, 2):
             raise ValueError("WELM_NPU_SUPERKERNEL_MOE must be 0, 1 or 2")

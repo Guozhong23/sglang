@@ -651,7 +651,8 @@ class Envs:
     # WeLM regional compilation; require SGLANG_NPU_ENABLE_STATIC_KERNEL.
     # Only selected target Decode/Verify graph buckets use these regions.
     # Ignored for the target when --enable-torch-compile selects the whole decoder.
-    WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ = EnvBool(False)
+    # 0: disabled; 1: Flash/Gate/OProj. Mode 2 needs the fused-QKV DSL adaptation.
+    WELM_NPU_SUPERKERNEL_ATTN = EnvInt(0)
     # 0: disabled; 1: routed GMM/SwiGLU/GMM; 2: target Decode/Verify full MoE
     # (950DT BF16), with low-latency DeepEP, local-sort EP or pure MoE TP.
     WELM_NPU_SUPERKERNEL_MOE = EnvInt(0)

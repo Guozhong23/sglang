@@ -485,7 +485,7 @@ class AscendAttnBackend(AttentionBackend):
             and envs.SGLANG_NPU_ENABLE_SUPERKERNEL.get()
             and (
                 getattr(model_runner.model, "npu_whole_model_enabled", False)
-                or envs.WELM_NPU_SUPERKERNEL_FLASH_GATE_OPROJ.get()
+                or envs.WELM_NPU_SUPERKERNEL_ATTN.get() == 1
             )
         ):
             self._init_welm_flash_kv_aliases()
