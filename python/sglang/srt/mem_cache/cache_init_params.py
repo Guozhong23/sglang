@@ -53,3 +53,4 @@ class CacheInitParams:
     component_registry_override: Optional[dict[ComponentType, type[TreeComponent]]] = (
         None
     )
+    enable_request_time_stats_logging: bool = False

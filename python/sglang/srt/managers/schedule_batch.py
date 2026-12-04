@@ -106,7 +106,11 @@ from sglang.srt.observability.metrics_collector import (
     DPCooperationInfo,
     SchedulerMetricsCollector,
 )
-from sglang.srt.observability.pd_time_stats import emit, request_record
+from sglang.srt.observability.pd_time_stats import (
+    emit,
+    record_prefix_cache_admission,
+    request_record,
+)
 from sglang.srt.observability.req_time_stats import (
     APIServerReqTimeStats,
     DPControllerReqTimeStats,
@@ -968,6 +972,9 @@ class Req(ReqDllmMixin):
         # time and used to estimate uncached tokens / sort by longest prefix for
         # load reporting.
         self.num_matched_prefix_tokens = 0
+        # Opt-in, CPU-scalar diagnostics. The pool counters are shared, never KV.
+        self.prefix_cache_stats: Optional[dict] = None
+        self.prefix_cache_pool_stats: Optional[dict] = None
         # Tokens loaded from storage backend (L3) during prefetch for this request
         self.storage_hit_length = 0
         # The node to lock until for swa radix tree lock ref
@@ -2415,6 +2422,9 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             input_id_pointer += input_id_lens[i]
 
             multimodal_inputs.append(req.multimodal_inputs)
+
+            if req.prefix_cache_stats is not None:
+                record_prefix_cache_admission(req, pre_len, seq_len - pre_len)
 
             # Only calculate cached_tokens once. Once retracted, the 'retracted_stain'
             # flag will always True

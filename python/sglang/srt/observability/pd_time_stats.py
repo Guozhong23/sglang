@@ -517,6 +517,80 @@ def timed_send_prepare(fn):
     return wrapped
 
 
+def record_prefix_cache_match(req, counters, match_limit, result):
+    """Keep the latest candidate match until its first actual admission.
+
+    No hash, token copy, tree walk, or device value read. Scheduler probes may
+    overwrite these scalars, but only admission makes them a cache-hit sample.
+    """
+    details = req.prefix_cache_stats
+    if details is None:
+        details = req.prefix_cache_stats = dict(
+            admitted=False,
+            input_tokens=len(req.origin_input_ids),
+            first_admission_attempt=None,
+            first_admission_retractions=None,
+            admit_ns=None,
+            usable_hit_tokens=None,
+            already_computed_tokens=None,
+            admission_count=0,
+            prefill_batches=0,
+            scheduled_extend_tokens=0,
+            publish_calls=0,
+            chunk_publish_calls=0,
+            first_publish_ns=None,
+            last_publish_ns=None,
+            last_publish_tokens=None,
+            max_publish_tokens=0,
+        )
+        req.prefix_cache_pool_stats = counters
+    if not details["admitted"]:
+        details["match_cache_epoch"] = counters["cache_epoch"]
+        details["match_limit_tokens"] = match_limit
+        details["full_kv_hit_length"] = result.full_kv_hit_length
+        details["matched_device_tokens"] = len(result.device_indices)
+        details["matched_host_tokens"] = result.host_hit_length
+
+
+def record_prefix_cache_admission(req, prefix_len, extend_len):
+    # Prepared work, including retries; no claim that a cancelled batch ran.
+    # Freeze the first admission's hit sample so later chunks cannot count the
+    # request's own computed prefix as an external cache hit.
+    details = req.prefix_cache_stats
+    details["prefill_batches"] += 1
+    details["scheduled_extend_tokens"] += extend_len
+    if req.extend_batch_idx == 1:
+        details["admission_count"] += 1
+    if not details["admitted"]:
+        details["admitted"] = True
+        details["first_admission_attempt"] = req.prefill_attempt_count
+        details["first_admission_retractions"] = req.retraction_count
+        details["admit_ns"] = int(req.time_stats.forward_entry_time * 1e9) or None
+        details["usable_hit_tokens"] = prefix_len
+        details["already_computed_tokens"] = req.already_computed
+
+
+def record_prefix_cache_publish(req, counters, prefix_len, *, chunked):
+    """Time a completed insert, not unique new KV or a transfer completion.
+
+    Prefix lengths may overlap between chunks and the final release. They must
+    not be summed as newly published tokens. Keep only first/last timestamps and
+    scalar counts, rather than allocating a per-chunk event list.
+    """
+    now = time.perf_counter_ns()
+    counters["publish_calls_total"] += 1
+    counters["last_publish_ns"] = now
+    details = req.prefix_cache_stats
+    if details is not None:
+        details["publish_calls"] += 1
+        details["chunk_publish_calls"] += int(chunked)
+        if details["first_publish_ns"] is None:
+            details["first_publish_ns"] = now
+        details["last_publish_ns"] = now
+        details["last_publish_tokens"] = prefix_len
+        details["max_publish_tokens"] = max(details["max_publish_tokens"], prefix_len)
+
+
 def request_record(req, event, **fields):
     stats = req.time_stats
     role = stats.disagg_mode_str()
@@ -548,7 +622,7 @@ def request_record(req, event, **fields):
             "completion_time",
         )
     timestamps = {name: int(getattr(stats, name) * 1e9) or None for name in names}
-    return identity(
+    record = identity(
         role,
         req.bootstrap_room,
         event=event,
@@ -560,3 +634,12 @@ def request_record(req, event, **fields):
         timestamps_ns=timestamps,
         **fields,
     )
+    if role == "prefill":
+        # Only scalars are retained. Snapshot before enqueueing: the writer must
+        # never observe mutations after this record's anchor_mono_ns. Pool totals
+        # are process-local snapshots, not evictions attributable to this request.
+        details = req.prefix_cache_stats
+        record["prefix_cache"] = details.copy() if details is not None else None
+        if req.prefix_cache_pool_stats is not None:
+            record["prefix_cache_pool"] = req.prefix_cache_pool_stats.copy()
+    return record

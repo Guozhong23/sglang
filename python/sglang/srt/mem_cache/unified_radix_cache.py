@@ -69,6 +69,10 @@ from sglang.srt.observability.metrics_collector import (
     StorageMetricsCollector,
     resolve_collector_class,
 )
+from sglang.srt.observability.pd_time_stats import (
+    record_prefix_cache_match,
+    record_prefix_cache_publish,
+)
 from sglang.srt.session.streaming_session import StreamingSession
 
 if TYPE_CHECKING:
@@ -128,6 +132,23 @@ class UnifiedRadixCache(BasePrefixCache):
         self.req_to_token_pool = params.req_to_token_pool
         self.token_to_kv_pool_allocator = params.token_to_kv_pool_allocator
         self.disable = params.disable
+        # Fixed-size scalar counters, sampled by existing PDRequestStats records.
+        # Keep totals monotonic across flushes; cache_epoch identifies resets.
+        self._request_cache_stats = (
+            dict(
+                page_size=params.page_size,
+                cache_epoch=0,
+                last_reset_ns=None,
+                publish_calls_total=0,
+                last_publish_ns=None,
+                evict_calls_total=0,
+                full_evicted_tokens_total=0,
+                swa_evicted_tokens_total=0,
+                last_evict_call_ns=None,
+            )
+            if params.enable_request_time_stats_logging
+            else None
+        )
 
         if params.enable_metrics:
             self.init_metrics_collector()
@@ -283,6 +304,9 @@ class UnifiedRadixCache(BasePrefixCache):
 
     def reset(self) -> None:
         self._reset_full()
+        if self._request_cache_stats is not None:
+            self._request_cache_stats["cache_epoch"] += 1
+            self._request_cache_stats["last_reset_ns"] = time.perf_counter_ns()
 
     def _reset_full(self) -> None:
         """Full reset: destroy entire tree and all state."""
@@ -393,6 +417,10 @@ class UnifiedRadixCache(BasePrefixCache):
             result = component.finalize_match_result_in_cache(params, result)
         # Finalizers must not emit actions; the walk's were applied above.
         assert not result.cache_actions
+        if self._request_cache_stats is not None and params.req is not None:
+            record_prefix_cache_match(
+                params.req, self._request_cache_stats, len(params.key), result
+            )
         return result
 
     def insert(self, params: InsertParams) -> InsertResult:
@@ -434,6 +462,14 @@ class UnifiedRadixCache(BasePrefixCache):
             self.writing_check(write_back=True)
 
         self.update_eviction_metrics(sum(tracker.values()), start_time)
+        if self._request_cache_stats is not None:
+            # Reuse the device eviction pass, including component cascades.
+            # Request-window frees and explicit cache resets are not evictions.
+            counters = self._request_cache_stats
+            counters["evict_calls_total"] += 1
+            counters["full_evicted_tokens_total"] += tracker[BASE_COMPONENT_TYPE]
+            counters["swa_evicted_tokens_total"] += tracker.get(ComponentType.SWA, 0)
+            counters["last_evict_call_ns"] = time.perf_counter_ns()
         return EvictResult(
             num_tokens_evicted=tracker[BASE_COMPONENT_TYPE],
             swa_num_tokens_evicted=tracker.get(ComponentType.SWA, 0),
@@ -655,6 +691,10 @@ class UnifiedRadixCache(BasePrefixCache):
             insert_params.key = radix_key
             insert_params.value = values
             result = self.insert(insert_params)
+            if self._request_cache_stats is not None:
+                record_prefix_cache_publish(
+                    req, self._request_cache_stats, page_aligned_len, chunked=False
+                )
 
             # Free unaligned tail (+ deferred truncation tail)
             segments = [(kv_indices[page_aligned_len:], page_aligned_len)]
@@ -747,6 +787,10 @@ class UnifiedRadixCache(BasePrefixCache):
         insert_params.key = radix_key
         insert_params.value = values
         result = self.insert(insert_params)
+        if self._request_cache_stats is not None:
+            record_prefix_cache_publish(
+                req, self._request_cache_stats, page_aligned_len, chunked=chunked
+            )
 
         # Match prefix
         match_result = self.match_prefix(MatchPrefixParams(key=radix_key))

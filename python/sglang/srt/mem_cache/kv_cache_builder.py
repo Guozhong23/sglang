@@ -226,6 +226,18 @@ def build_kv_cache(
         eviction_policy=server_args.radix_eviction_policy,
         enable_metrics=enable_metrics,
         enable_kv_cache_events=enable_kv_cache_events,
+        # One representative per prefill DP replica; no extra KV event stream.
+        enable_request_time_stats_logging=(
+            server_args.enable_request_time_stats_logging
+            and server_args.disaggregation_mode == "prefill"
+            and not disable_radix_cache
+            and ps.attn_tp_rank == 0
+            and ps.attn_cp_rank == 0
+            and ps.pp_rank == 0
+            and logging.getLogger("sglang.srt.managers.schedule_batch").isEnabledFor(
+                logging.INFO
+            )
+        ),
         enable_session_radix_cache=server_args.enable_session_radix_cache,
         enable_mamba_extra_buffer=server_args.enable_mamba_extra_buffer(),
         enable_mamba_extra_buffer_lazy=server_args.enable_mamba_extra_buffer_lazy(),
