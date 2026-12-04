@@ -9,6 +9,7 @@ Run: python test/manual/test_schedule_policy_contracts.py
 
 import ast
 import logging
+import math
 import time
 import unittest
 from array import array
@@ -109,6 +110,7 @@ POLICY = load_nodes(
         "Enum": Enum,
         "auto": auto,
         "Union": Union,
+        "math": math,
         "Counter": Counter,
         "defaultdict": defaultdict,
         "RadixCache": Cache,
@@ -154,8 +156,8 @@ def req(rid, length, arrival=0, matched=0, token=1):
     )
 
 
-def policy(name="hrrn", cache=None):
-    return SchedulePolicy(name, cache or Cache(), False, False, False)
+def policy(name="hrrn", cache=None, **kwargs):
+    return SchedulePolicy(name, cache or Cache(), False, False, False, **kwargs)
 
 
 def ids(queue):
@@ -233,7 +235,7 @@ class TestShortestPrefillFirst(unittest.TestCase):
         replay.output_ids = [0] * 50
         zero = req("zero", 10, matched=10)
         queue = [replay, cached, zero]
-        SchedulePolicy._sort_by_shortest_prefill(queue, set())
+        policy("shortest-prefill-first")._sort_by_shortest_prefill(queue, set())
         self.assertEqual(ids(queue), ["zero", "cached", "replay"])
         self.assertEqual(
             [SchedulePolicy._shortest_prefill_work(r) for r in queue], [1, 10, 60]
@@ -245,7 +247,7 @@ class TestShortestPrefillFirst(unittest.TestCase):
         newer.time_stats.wait_queue_entry_time = 2
         equal.time_stats.wait_queue_entry_time = 2
         queue = [newer, equal, older]
-        SchedulePolicy._sort_by_shortest_prefill(queue, set())
+        policy("shortest-prefill-first")._sort_by_shortest_prefill(queue, set())
         self.assertEqual(queue, [older, newer, equal])
 
     def test_calc_priority_matches_cache_and_deprioritizes_duplicate(self):
@@ -255,8 +257,54 @@ class TestShortestPrefillFirst(unittest.TestCase):
         self.assertEqual(ids(queue), ["cached", "long"])
         duplicate = req("duplicate", 1)
         queue.append(duplicate)
-        SchedulePolicy._sort_by_shortest_prefill(queue, {"duplicate"})
+        policy("shortest-prefill-first")._sort_by_shortest_prefill(queue, {"duplicate"})
         self.assertIs(queue[-1], duplicate)
+
+    def test_aging_promotes_old_work_and_preserves_duplicate_deprioritization(self):
+        spf = policy("shortest-prefill-first", shortest_prefill_aging_factor=0.5)
+        old = req("old", 1000)
+        fresh = req("fresh", 10, arrival=3000, token=2)
+        queue = [fresh, old]
+        spf.calc_priority(queue, processed_tokens=1000)
+        self.assertEqual(queue, [fresh, old])
+        spf.calc_priority(queue, processed_tokens=3000)
+        self.assertEqual(queue, [old, fresh])
+        spf._sort_by_shortest_prefill(queue, {"old"}, processed_tokens=3000)
+        self.assertEqual(queue, [fresh, old])
+
+    def test_aging_ranks_continuation_but_charges_real_pages(self):
+        spf = policy("shortest-prefill-first", shortest_prefill_aging_factor=0.5)
+        continuation = admission_req("continuation", 16384)
+        waiting = [req("fresh", 257, arrival=3000)]
+        self.assertEqual(
+            spf.shortest_prefill_chunk_limit(
+                continuation, waiting, 4096, 256, processed_tokens=3000
+            ),
+            3584,
+        )
+        waiting[0].arrival_processed_tokens = 40000
+        self.assertIsNone(
+            spf.shortest_prefill_chunk_limit(
+                continuation, waiting, 4096, 256, processed_tokens=40000
+            )
+        )
+        # An aged contender can win even when its raw work exceeds the remainder.
+        continuation.arrival_processed_tokens = 40000
+        continuation.prefix_indices = [0] * 16128
+        waiting[0].arrival_processed_tokens = 0
+        self.assertEqual(
+            spf.shortest_prefill_chunk_limit(
+                continuation, waiting, 4096, 256, processed_tokens=40000
+            ),
+            3584,
+        )
+
+    def test_invalid_aging_factor_is_rejected(self):
+        for value in (-0.5, float("nan"), float("inf")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "finite"):
+                policy("shortest-prefill-first", shortest_prefill_aging_factor=value)
+        with self.assertRaisesRegex(ValueError, "requires schedule_policy"):
+            policy("fcfs", shortest_prefill_aging_factor=0.5)
 
     def test_cache_disabled_rejected_and_large_queue_still_sorted(self):
         with self.assertRaises(ValueError):
@@ -640,6 +688,8 @@ class TestQueueAndLaunchAccounting(unittest.TestCase):
                 scheduler = NS(
                     forward_ct=0,
                     processed_tokens_counter=100,
+                    pd_host_timing=None,
+                    pd_deferred_release_guard=None,
                     scripted_scheduler_hook=None,
                     profiler_manager=NS(_profile_batch_predicate=lambda batch: None),
                     forward_sleep_time=None,
@@ -671,10 +721,12 @@ class TestQueueAndLaunchAccounting(unittest.TestCase):
                     observations.append(scheduler.processed_tokens_counter)
                     return result
 
-                scheduler.model_worker = NS(forward_batch_generation=forward)
+                scheduler.model_worker = NS(
+                    forward_batch_generation=forward, war_fastpath_runner=NS()
+                )
                 batch = NS(
                     extend_num_tokens=16512,
-                    forward_mode=NS(is_prebuilt=lambda: False),
+                    forward_mode=NS(is_prebuilt=lambda: False, is_extend=lambda: True),
                     reqs=[req("p", 33024)],
                     spec_algorithm=non_spec,
                     req_pool_indices=[0],
@@ -688,6 +740,12 @@ class TestQueueAndLaunchAccounting(unittest.TestCase):
                 self.assertEqual(scheduler.processed_tokens_counter, 33124)
                 self.assertEqual(scheduler.forward_ct, 2)
                 self.assertEqual(batch.forward_iter, 2)
+                # A reused decode batch still holds the previous extend length.
+                scheduler.disaggregation_mode = DisaggregationMode.NULL
+                batch.forward_mode.is_extend = lambda: False
+                for _ in range(2):
+                    self.assertIs(SCHEDULER["run_batch"](scheduler, batch), result)
+                self.assertEqual(observations, [16612, 33124, 33124, 33124])
 
 
 if __name__ == "__main__":

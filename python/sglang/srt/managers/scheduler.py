@@ -1169,6 +1169,7 @@ class Scheduler(
             self.enable_hierarchical_cache,
             self.enable_priority_scheduling,
             self.schedule_low_priority_values_first,
+            shortest_prefill_aging_factor=get_schedule().shortest_prefill_aging_factor,
         )
         self.prefill_delayer: Optional[PrefillDelayer] = None
         self.max_prefill_bs: int = 0
@@ -3406,6 +3407,7 @@ class Scheduler(
                 reservable_reqs,
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
+                processed_tokens=self.processed_tokens_counter,
             )
             self.chunked_req = adder.add_chunked_req(chunked_req)
             if (
@@ -3813,8 +3815,9 @@ class Scheduler(
             host_timing.forward_iter = batch.forward_iter
             host_timing.mark("run_batch_begin_ns")
 
-        # Accumulate the prefill-token counter used by the HRRN scheduling policy.
-        if batch.extend_num_tokens:
+        # A batch reused for decode can retain extend_num_tokens from prefill.
+        # Advance the HRRN and shortest-prefill-first clock only on extend launches.
+        if batch.forward_mode.is_extend() and batch.extend_num_tokens:
             self.processed_tokens_counter += batch.extend_num_tokens
 
         if self.scripted_scheduler_hook is not None:

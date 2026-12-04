@@ -828,6 +828,12 @@ class ServerArgs:
         ),
         NS("schedule"),
     ] = "fcfs"
+    shortest_prefill_aging_factor: A[
+        float,
+        "With --schedule-policy shortest-prefill-first, lower a request's rank by this "
+        "many tokens per prefill token processed since it entered the queue. 0 disables aging.",
+        NS("schedule"),
+    ] = dataclasses.field(default=0.0, kw_only=True)
     enable_priority_scheduling: A[
         bool,
         "Enable priority scheduling. Requests with higher priority integer values will be scheduled first by default.",

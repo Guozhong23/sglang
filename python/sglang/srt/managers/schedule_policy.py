@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 # ==============================================================================
 """Request scheduler policy"""
 
+import math
 import os
 import random
 from collections import Counter, defaultdict
@@ -174,8 +175,23 @@ class SchedulePolicy:
         enable_hierarchical_cache: bool,
         enable_priority_scheduling: bool,
         schedule_low_priority_values_first: bool,
+        shortest_prefill_aging_factor: float = 0.0,
     ):
         self.policy = self._validate_and_adjust_policy(policy, tree_cache)
+        if not math.isfinite(shortest_prefill_aging_factor) or (
+            shortest_prefill_aging_factor < 0
+        ):
+            raise ValueError(
+                f"shortest_prefill_aging_factor must be finite and >= 0, got {shortest_prefill_aging_factor}"
+            )
+        if (
+            shortest_prefill_aging_factor
+            and self.policy != CacheAwarePolicy.SHORTEST_PREFILL_FIRST
+        ):
+            raise ValueError(
+                "shortest_prefill_aging_factor requires schedule_policy=shortest-prefill-first"
+            )
+        self.shortest_prefill_aging_factor = shortest_prefill_aging_factor
         self.tree_cache = tree_cache
         self.enable_hierarchical_cache = enable_hierarchical_cache
         self.enable_priority_scheduling = enable_priority_scheduling
@@ -228,8 +244,10 @@ class SchedulePolicy:
                     waiting_queue, temporary_deprioritized, processed_tokens
                 )
             elif policy == CacheAwarePolicy.SHORTEST_PREFILL_FIRST:
-                SchedulePolicy._sort_by_shortest_prefill(
-                    waiting_queue, temporary_deprioritized
+                self._sort_by_shortest_prefill(
+                    waiting_queue,
+                    temporary_deprioritized,
+                    processed_tokens=processed_tokens,
                 )
                 self._shortest_prefill_calls += 1
                 if waiting_queue and self._shortest_prefill_calls % 128 == 1:
@@ -349,15 +367,26 @@ class SchedulePolicy:
             len(r.origin_input_ids) + len(r.output_ids) - r.num_matched_prefix_tokens,
         )
 
-    @staticmethod
+    def _shortest_prefill_rank(self, r: Req, work: int, processed_tokens: int) -> float:
+        if not self.shortest_prefill_aging_factor:
+            return work
+        waited_tokens = max(0, processed_tokens - r.arrival_processed_tokens)
+        return work - self.shortest_prefill_aging_factor * waited_tokens
+
     def _sort_by_shortest_prefill(
-        waiting_queue: List[Req], temporary_deprioritized: Set[int]
+        self,
+        waiting_queue: List[Req],
+        temporary_deprioritized: Set[int],
+        *,
+        processed_tokens: int = 0,
     ) -> None:
         # Prioritize short uncached prefills while deferring duplicate prefixes.
         waiting_queue.sort(
             key=lambda r: (
                 r.rid in temporary_deprioritized,
-                SchedulePolicy._shortest_prefill_work(r),
+                self._shortest_prefill_rank(
+                    r, self._shortest_prefill_work(r), processed_tokens
+                ),
                 r.time_stats.wait_queue_entry_time,
             )
         )
@@ -368,6 +397,8 @@ class SchedulePolicy:
         waiting_queue: Iterable[Req],
         budget: int,
         page_size: int,
+        *,
+        processed_tokens: int = 0,
     ) -> Optional[int]:
         """Cap the active prefill chunk to reserve tokens for shorter waiting requests."""
         if (
@@ -378,11 +409,17 @@ class SchedulePolicy:
         remaining = len(chunked_req.full_untruncated_fill_ids) - len(
             chunked_req.prefix_indices
         )
+        chunked_rank = self._shortest_prefill_rank(
+            chunked_req, remaining, processed_tokens
+        )
         reserved = 0
         for req in waiting_queue:
             work = self._shortest_prefill_work(req)
             charge = ((work + page_size - 1) // page_size) * page_size
-            if work >= remaining or reserved + charge > budget - page_size:
+            if (
+                self._shortest_prefill_rank(req, work, processed_tokens) >= chunked_rank
+                or reserved + charge > budget - page_size
+            ):
                 break
             reserved += charge
         if not reserved:
