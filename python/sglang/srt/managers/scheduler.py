@@ -262,6 +262,10 @@ from sglang.srt.model_executor.forward_batch_info import PPProxyTensors
 from sglang.srt.model_loader.utils import get_resolved_model_impl
 from sglang.srt.multiplex.multiplexing_mixin import SchedulerMultiplexMixin
 from sglang.srt.observability.metrics_collector import SchedulerMetricsCollector
+from sglang.srt.observability.pd_time_stats import (
+    PrefillHostTiming,
+    light_timing_enabled,
+)
 from sglang.srt.observability.req_time_stats import (
     set_schedule_time_batch,
     set_time_batch,
@@ -1248,6 +1252,21 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
+        self.pd_light_timing = light_timing_enabled(self.server_args) and (
+            self.disaggregation_mode
+            in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE)
+        )
+        self.pd_host_timing = (
+            PrefillHostTiming(
+                tp_rank=self.ps.attn_tp_rank,
+                dp_rank=self.ps.attn_dp_rank,
+                cp_rank=self.ps.attn_cp_rank,
+                pp_rank=self.ps.pp_rank,
+            )
+            if self.pd_light_timing
+            and self.disaggregation_mode == DisaggregationMode.PREFILL
+            else None
+        )
         self.transfer_backend = TransferBackend(
             get_disagg().disaggregation_transfer_backend
         )
@@ -1681,11 +1700,20 @@ class Scheduler(
         ev = runner.war_fastpath_read_done_event
         runner.war_fastpath_read_done_event = None
         if not self._war_barrier_enabled:
+            if self.pd_host_timing is not None:
+                self.pd_host_timing.war_mode = "disabled"
+                self.pd_host_timing.war_forward_iter = self.forward_ct
             return
         if ev is not None and not envs.SGLANG_FORCE_COARSE_WAR_BARRIER.get():
             self.schedule_stream.wait_event(ev)
+            if self.pd_host_timing is not None:
+                self.pd_host_timing.war_mode = "read_done_event"
         else:
             self.schedule_stream.wait_stream(self.forward_stream)
+            if self.pd_host_timing is not None:
+                self.pd_host_timing.war_mode = "forward_stream"
+        if self.pd_host_timing is not None:
+            self.pd_host_timing.war_forward_iter = self.forward_ct
 
     @DynamicGradMode()
     def event_loop_normal(self):
@@ -3405,6 +3433,9 @@ class Scheduler(
         set_time_batch(can_run_list, "set_forward_entry_time")
 
         # Create a new batch
+        host_timing = self.pd_host_timing
+        if host_timing is not None:
+            host_timing.begin_batch()
         new_batch = ScheduleBatch.init_new(
             can_run_list,
             self.req_to_token_pool,
@@ -3415,6 +3446,8 @@ class Scheduler(
             self.spec_algorithm,
             chunked_req=self.chunked_req,
         )
+        if host_timing is not None:
+            host_timing.mark("batch_init_end_ns")
 
         new_batch.contains_last_prefill_chunk = (
             self.chunked_req is None or len(can_run_list) != 1
@@ -3427,7 +3460,11 @@ class Scheduler(
                 self.tree_cache.ready_to_load_host_cache()
             )
 
+        if host_timing is not None:
+            host_timing.mark("extend_prepare_begin_ns")
         new_batch.prepare_for_extend()
+        if host_timing is not None:
+            host_timing.mark("extend_prepare_end_ns")
 
         if self.tp_worker.model_runner.prefill_aware_swa:
             for req in can_run_list:
@@ -3664,6 +3701,11 @@ class Scheduler(
         self.forward_ct += 1
         batch.forward_iter = self.forward_ct
         batch.launch_ts = time.monotonic()
+        host_timing = self.pd_host_timing
+        if host_timing is not None:
+            host_timing.previous_forward_iter = host_timing.forward_iter
+            host_timing.forward_iter = batch.forward_iter
+            host_timing.mark("run_batch_begin_ns")
 
         # Accumulate the prefill-token counter used by the HRRN scheduling policy.
         if batch.extend_num_tokens:
@@ -3684,8 +3726,16 @@ class Scheduler(
 
         # PD prefill: early-send cached prefix KV, overlapping the suffix forward.
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
+            if host_timing is not None:
+                host_timing.mark("early_send_begin_ns")
             for req in batch.reqs:
+                if host_timing is not None:
+                    timing = getattr(req.disagg_kv_sender, "pd_timing", None)
+                    if timing is not None and timing.light:
+                        timing.forward_iter = batch.forward_iter
                 self.maybe_send_cached_prefix_chunk(req)
+            if host_timing is not None:
+                host_timing.mark("early_send_end_ns")
 
         # Run forward
         if self.is_generation:

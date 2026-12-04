@@ -61,6 +61,7 @@ from sglang.srt.observability.pd_time_stats import (
     TimingExecutor,
     begin_chunk,
     end_chunk,
+    light_timing_enabled,
     timed_component,
 )
 from sglang.srt.observability.trace import (
@@ -217,6 +218,13 @@ class MooncakeKVManager(CommonKVManager):
     ):
         super().__init__(args, disaggregation_mode, server_args, is_mla_backend)
         self.pd_timings = {} if server_args.enable_request_time_stats_logging else None
+        self.pd_light_timing = (
+            disaggregation_mode == DisaggregationMode.PREFILL
+            and light_timing_enabled(server_args)
+        )
+        self.pd_prepare_tid = (
+            threading.get_native_id() if self.pd_light_timing else None
+        )
         self.init_engine()
         self.register_buffer_to_engine()
         self.enable_staging = envs.SGLANG_DISAGG_STAGING_BUFFER.get()
@@ -1575,6 +1583,7 @@ class MooncakeKVManager(CommonKVManager):
             executor = TimingExecutor(executor)
         staging_strategy = None
         device_bound = False
+        worker_tid = threading.get_native_id() if self.pd_light_timing else None
         if self.enable_trace:
             trace_set_thread_info(
                 f"mooncake transfer worker {worker_index}",
@@ -1590,6 +1599,12 @@ class MooncakeKVManager(CommonKVManager):
                 kv_chunk: TransferKVChunk = queue.get()
                 timing = kv_chunk.pd_timing
                 token = begin_chunk(timing)
+                light = timing is not None and timing.light
+                if light:
+                    timing.fields["worker_tid"] = worker_tid
+                    timing.fields.setdefault(
+                        "wait_event_present", kv_chunk.wait_event is not None
+                    )
                 if self.enable_trace:
                     kv_chunk.trace_ctx.rebuild_thread_context()
                     kv_chunk.trace_ctx.trace_slice_start(
@@ -1602,11 +1617,28 @@ class MooncakeKVManager(CommonKVManager):
                     # The previous forward can still be writing this cached prefix.
                     if room_status not in (None, KVPoll.Failed):
                         if not device_bound:
-                            torch.get_device_module(self.server_args.device).set_device(
-                                self.kv_args.gpu_id
-                            )
+                            if light:
+                                timing.events["device_bind_begin"] = (
+                                    time.perf_counter_ns()
+                                )
+                            try:
+                                torch.get_device_module(
+                                    self.server_args.device
+                                ).set_device(self.kv_args.gpu_id)
+                            finally:
+                                if light:
+                                    timing.events["device_bind_end"] = (
+                                        time.perf_counter_ns()
+                                    )
                             device_bound = True
-                        kv_chunk.wait_event.synchronize()
+                        if light:
+                            timing.fields["event_wait_tid"] = worker_tid
+                            timing.events["event_wait_begin"] = time.perf_counter_ns()
+                        try:
+                            kv_chunk.wait_event.synchronize()
+                        finally:
+                            if light:
+                                timing.events["event_wait_end"] = time.perf_counter_ns()
                         # The scheduler may have aborted the room during the wait.
                         room_status = self.request_status.get(kv_chunk.room)
                     kv_chunk.wait_event = None
@@ -1646,9 +1678,14 @@ class MooncakeKVManager(CommonKVManager):
                 # When staging transfer is not yet ready (watermark/allocation pending),
                 # the chunk is re-enqueued and we break out of the req loop to retry later.
                 staging_deferred = False
+                if light:
+                    timing.fields["real_peer_count"] = 0
+                    timing.fields["dummy_peer_count"] = 0
                 for req in reqs_to_be_processed:
                     start_ts = time.perf_counter()
                     if not req.is_dummy:
+                        if light:
+                            timing.fields["real_peer_count"] += 1
                         target_rank_registration_info = self.decode_kv_args_table.get(
                             req.mooncake_session_id
                         )
@@ -1859,6 +1896,8 @@ class MooncakeKVManager(CommonKVManager):
                                     )
                     else:
                         # Dummy request means the decode instance is not used, so its status can be marked as success directly
+                        if light:
+                            timing.fields["dummy_peer_count"] += 1
                         # Dummy request does not need to sync status to decode endpoint
                         if kv_chunk.is_last_chunk and req.room in self.request_status:
                             self.update_status(req.room, KVPoll.Success)
@@ -2183,11 +2222,14 @@ class MooncakeKVManager(CommonKVManager):
         timing = RequestTiming(
             self.disaggregation_mode.value,
             room,
+            light=self.pd_light_timing,
             tp_rank=self.attn_tp_rank,
             dp_rank=self.attn_dp_rank,
             cp_rank=self.attn_cp_rank,
             pp_rank=self.pp_rank,
         )
+        if self.pd_light_timing:
+            timing.fields["prepare_tid"] = self.pd_prepare_tid
         self.pd_timings[room] = timing
         return timing
 
@@ -2290,6 +2332,22 @@ class MooncakeKVSender(CommonKVSender):
         )
         wait_event = getattr(self, "_early_send_wait_event", None)
         self._early_send_wait_event = None
+        if (
+            wait_event is not None
+            and self.pd_timing is not None
+            and self.pd_timing.light
+        ):
+            timing = self.pd_timing
+            # Copy only scalars before publishing the chunk. No Event ownership
+            # or readiness query is added by diagnostics.
+            timing.prepare["event_record_begin_ns"] = timing.event_record_begin_ns
+            timing.prepare["event_record_end_ns"] = timing.event_record_end_ns
+            timing.prepare["event_before_forward_iter"] = (
+                timing.event_before_forward_iter
+            )
+            timing.prepare["event_previous_forward_iter"] = (
+                timing.event_previous_forward_iter
+            )
         if should_skip:
             return
 

@@ -325,6 +325,10 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         self.metadata_buffers = metadata_buffers
         self.req_to_metadata_buffer_idx_allocator = req_to_metadata_buffer_idx_allocator
         self.scheduler = scheduler
+        self.pd_light_timing = scheduler.pd_light_timing
+        self.pd_admission_reason = self.pd_admission_room = None
+        self.pd_admission_available = self.pd_admission_required = None
+        self.pd_not_waiting_for_input = 0
         self.transfer_queue = transfer_queue
         self.tree_cache = tree_cache
         self.gloo_group = gloo_group
@@ -899,6 +903,11 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
         pp_bad_rids: Optional[List[str]] = None,
     ) -> Tuple[List[DecodeRequest], List[DecodeRequest]]:
         """Pop the preallocated requests from the pending queue (FIFO)."""
+        log_light = self.pd_light_timing
+        if log_light:
+            self.pd_admission_reason = self.pd_admission_room = None
+            self.pd_admission_available = self.pd_admission_required = None
+            self.pd_not_waiting_for_input = 0
         is_pp_mode = self.pp_size > 1
         if is_pp_mode and (pp_good_rids is None or pp_bad_rids is None):
             raise ValueError("PP consensus is required when pp_size > 1")
@@ -996,15 +1005,36 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 continue
 
             if not decode_req.waiting_for_input:
+                if log_light:
+                    self.pd_not_waiting_for_input += 1
                 continue
 
-            if self.req_to_token_pool.available_size() <= 0:
+            req_slots_available = self.req_to_token_pool.available_size()
+            if req_slots_available <= 0:
+                if log_light:
+                    self.pd_admission_reason = "request_slots"
+                    self.pd_admission_room = decode_req.req.bootstrap_room
+                    self.pd_admission_available = req_slots_available
+                    self.pd_admission_required = 1
                 break
 
-            if self.req_to_metadata_buffer_idx_allocator.available_size() <= 0:
+            metadata_slots_available = (
+                self.req_to_metadata_buffer_idx_allocator.available_size()
+            )
+            if metadata_slots_available <= 0:
+                if log_light:
+                    self.pd_admission_reason = "metadata_slots"
+                    self.pd_admission_room = decode_req.req.bootstrap_room
+                    self.pd_admission_available = metadata_slots_available
+                    self.pd_admission_required = 1
                 break
 
             if hisparse_req_budget <= 0:
+                if log_light:
+                    self.pd_admission_reason = "hisparse_request_budget"
+                    self.pd_admission_room = decode_req.req.bootstrap_room
+                    self.pd_admission_available = hisparse_req_budget
+                    self.pd_admission_required = 1
                 break
 
             # Memory estimation: don't add if the projected memory cannot be met
@@ -1050,23 +1080,31 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                 required_alloc_tokens + self.num_reserved_decode_tokens
             )
 
-            if (
-                max(
-                    required_tokens_for_request,
-                    origin_input_len
-                    - prefix_len
-                    + min(
-                        decode_req.req.sampling_params.max_new_tokens,
-                        CLIP_MAX_NEW_TOKEN,
-                    )
-                    - retractable_tokens,
+            projected_full_required = max(
+                required_tokens_for_request,
+                origin_input_len
+                - prefix_len
+                + min(
+                    decode_req.req.sampling_params.max_new_tokens,
+                    CLIP_MAX_NEW_TOKEN,
                 )
-                > full_allocatable_tokens
-            ):
+                - retractable_tokens,
+            )
+            if projected_full_required > full_allocatable_tokens:
+                if log_light:
+                    self.pd_admission_reason = "full_token_budget"
+                    self.pd_admission_room = decode_req.req.bootstrap_room
+                    self.pd_admission_available = full_allocatable_tokens
+                    self.pd_admission_required = projected_full_required
                 if prefix_len > 0:
                     self.tree_cache.dec_lock_ref(decode_req.req.last_node)
                 break
             if required_tokens_for_request > full_allocatable_tokens:
+                if log_light:
+                    self.pd_admission_reason = "full_token_budget"
+                    self.pd_admission_room = decode_req.req.bootstrap_room
+                    self.pd_admission_available = full_allocatable_tokens
+                    self.pd_admission_required = required_tokens_for_request
                 if prefix_len > 0:
                     self.tree_cache.dec_lock_ref(decode_req.req.last_node)
                 break
@@ -1078,13 +1116,16 @@ class DecodePreallocQueue(DecodeHiCachePreallocMixin):
                     decode_req.req.sampling_params.max_new_tokens,
                     CLIP_MAX_NEW_TOKEN,
                 )
-                if (
-                    max(
-                        swa_required,
-                        swa_len + max_new_tokens - retractable_swa_tokens,
-                    )
-                    > swa_allocatable_tokens
-                ):
+                projected_swa_required = max(
+                    swa_required,
+                    swa_len + max_new_tokens - retractable_swa_tokens,
+                )
+                if projected_swa_required > swa_allocatable_tokens:
+                    if log_light:
+                        self.pd_admission_reason = "swa_token_budget"
+                        self.pd_admission_room = decode_req.req.bootstrap_room
+                        self.pd_admission_available = swa_allocatable_tokens
+                        self.pd_admission_required = projected_swa_required
                     if prefix_len > 0:
                         self.tree_cache.dec_lock_ref(decode_req.req.last_node)
                     break
@@ -2406,33 +2447,43 @@ class SchedulerDisaggregationDecodeMixin:
             if log_queue:
                 queue_end_ns = time.perf_counter_ns()
                 if transferred_reqs or queue_end_ns - queue_enter_ns >= 10_000_000:
-                    emit(
-                        "PDDecodeQueueStats ",
-                        identity(
-                            "decode",
-                            None,
-                            tp_rank=self.disagg_decode_transfer_queue.tp_rank,
-                            queue_enter_ns=queue_enter_ns,
-                            prealloc_begin_ns=prealloc_begin_ns,
-                            prealloc_end_ns=prealloc_end_ns,
-                            poll_begin_ns=poll_begin_ns,
-                            poll_end_ns=poll_end_ns,
-                            queue_end_ns=queue_end_ns,
-                            previous_poll_begin_ns=getattr(
-                                self, "_pd_previous_poll_begin_ns", None
-                            ),
-                            previous_poll_end_ns=getattr(
-                                self, "_pd_previous_poll_end_ns", None
-                            ),
-                            prealloc_count=prealloc_count,
-                            transfer_count=transfer_count,
-                            new_transfers=len(req_conns),
-                            completed=[
-                                (req.rid, req.bootstrap_room)
-                                for req in transferred_reqs
-                            ],
+                    record = identity(
+                        "decode",
+                        None,
+                        tp_rank=self.disagg_decode_transfer_queue.tp_rank,
+                        queue_enter_ns=queue_enter_ns,
+                        prealloc_begin_ns=prealloc_begin_ns,
+                        prealloc_end_ns=prealloc_end_ns,
+                        poll_begin_ns=poll_begin_ns,
+                        poll_end_ns=poll_end_ns,
+                        queue_end_ns=queue_end_ns,
+                        previous_poll_begin_ns=getattr(
+                            self, "_pd_previous_poll_begin_ns", None
                         ),
+                        previous_poll_end_ns=getattr(
+                            self, "_pd_previous_poll_end_ns", None
+                        ),
+                        prealloc_count=prealloc_count,
+                        transfer_count=transfer_count,
+                        new_transfers=len(req_conns),
+                        completed=[
+                            (req.rid, req.bootstrap_room)
+                            for req in transferred_reqs
+                        ],
                     )
+                    if self.pd_light_timing:
+                        prealloc = self.disagg_decode_prealloc_queue
+                        record["admission"] = dict(
+                            stop_reason=prealloc.pd_admission_reason,
+                            blocked_room=prealloc.pd_admission_room,
+                            available=prealloc.pd_admission_available,
+                            required=prealloc.pd_admission_required,
+                            not_waiting_for_input_count=(
+                                prealloc.pd_not_waiting_for_input
+                            ),
+                            running_count=len(self.running_batch.reqs),
+                        )
+                    emit("PDDecodeQueueStats ", record)
                 # Constant-size history, including fast polls with no output log.
                 self._pd_previous_poll_begin_ns = poll_begin_ns
                 self._pd_previous_poll_end_ns = poll_end_ns

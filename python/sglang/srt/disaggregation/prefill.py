@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import time
 from array import array
 from collections import deque
 from http import HTTPStatus
@@ -561,6 +562,7 @@ class SchedulerDisaggregationPrefillMixin:
     @torch.no_grad()
     def event_loop_normal_disagg_prefill(self: Scheduler) -> None:
         """A normal scheduler loop for prefill worker in disaggregation mode."""
+        host_timing = self.pd_host_timing
         while True:
             # Receive requests
             recv_reqs = self.request_receiver.recv_requests()
@@ -577,9 +579,13 @@ class SchedulerDisaggregationPrefillMixin:
             )
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
+            if host_timing is not None:
+                host_timing.mark("ngram_begin_ns")
             batch = self.ngram_embedding_manager.prepare_for_forward(
                 batch, chunked_req=self.chunked_req
             )
+            if host_timing is not None:
+                host_timing.end_prepare()
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
@@ -587,8 +593,13 @@ class SchedulerDisaggregationPrefillMixin:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
                 result = self.run_batch(batch)
+                if host_timing is not None:
+                    host_timing.mark("run_batch_return_ns")
+                    host_timing.finish_batch(batch)
                 self.process_batch_result(batch, result)
             else:
+                if host_timing is not None:
+                    host_timing.finish_batch(None)
                 self.on_idle()
 
             self.process_disagg_prefill_inflight_queue()
@@ -599,6 +610,7 @@ class SchedulerDisaggregationPrefillMixin:
     @torch.no_grad()
     def event_loop_overlap_disagg_prefill(self: Scheduler) -> None:
         self.result_queue = deque()
+        host_timing = self.pd_host_timing
 
         while True:
             # Receive requests
@@ -616,9 +628,13 @@ class SchedulerDisaggregationPrefillMixin:
             )
             self.running_batch = plan.running_batch
             batch = plan.batch_to_run
+            if host_timing is not None:
+                host_timing.mark("ngram_begin_ns")
             batch = self.ngram_embedding_manager.prepare_for_forward(
                 batch, chunked_req=self.chunked_req
             )
+            if host_timing is not None:
+                host_timing.end_prepare()
             self.cur_batch_for_debug = batch
 
             # Launch the current batch
@@ -626,9 +642,15 @@ class SchedulerDisaggregationPrefillMixin:
                 if self.enable_staging:
                     self.maybe_prefetch_staging_for_batch(batch)
                 batch_result = self.run_batch(batch)
+                if host_timing is not None:
+                    host_timing.mark("run_batch_return_ns")
                 self._apply_war_barrier()
+                if host_timing is not None:
+                    host_timing.finish_batch(batch)
                 self.result_queue.append((batch.copy(), batch_result))
             else:
+                if host_timing is not None:
+                    host_timing.finish_batch(None)
                 batch_result = None
 
             # Process the last batch
@@ -672,7 +694,14 @@ class SchedulerDisaggregationPrefillMixin:
         )
 
         if copy_done is not None:
+            if self.pd_host_timing is not None:
+                copy_begin_ns = time.perf_counter_ns()
             copy_done.synchronize()
+            if self.pd_host_timing is not None:
+                copy_end_ns = time.perf_counter_ns()
+                self.pd_host_timing.record_copy_done(
+                    batch.forward_iter, copy_begin_ns, copy_end_ns
+                )
         if result.routed_experts_output is not None:
             result.routed_experts_output.finalize()
             result.routed_experts_output = None
@@ -702,6 +731,11 @@ class SchedulerDisaggregationPrefillMixin:
         for i, (req, next_token_id) in enumerate(
             zip(batch.reqs, next_token_ids, strict=True)
         ):
+            if self.pd_host_timing is not None:
+                timing = getattr(req.disagg_kv_sender, "pd_timing", None)
+                if timing is not None and timing.light:
+                    # Overlap processes a different batch from the current launch.
+                    timing.forward_iter = batch.forward_iter
             if req.inflight_middle_chunks <= 0:
                 req.time_stats.set_prefill_finished_time()
 
@@ -1103,9 +1137,19 @@ class SchedulerDisaggregationPrefillMixin:
         # event now so the transfer worker can wait on those writes before the
         # RDMA read, instead of racing them.
         if self.enable_overlap:
+            timing = getattr(req.disagg_kv_sender, "pd_timing", None)
+            light = timing is not None and timing.light
+            if light:
+                timing.event_record_begin_ns = time.perf_counter_ns()
             ev = torch.cuda.Event()
             ev.record(self.forward_stream)
             req.disagg_kv_sender._early_send_wait_event = ev
+            if light:
+                timing.event_record_end_ns = time.perf_counter_ns()
+                timing.event_before_forward_iter = self.pd_host_timing.forward_iter
+                timing.event_previous_forward_iter = (
+                    self.pd_host_timing.previous_forward_iter
+                )
         self.send_kv_chunk(req, last_chunk=False, end_idx=cached_end)
 
     @timed_send_prepare
@@ -1141,8 +1185,15 @@ class SchedulerDisaggregationPrefillMixin:
             return
 
         state_indices: Optional[List] = None
+        timing = getattr(req.disagg_kv_sender, "pd_timing", None)
+        detail = timing.prepare if timing is not None and timing.light else None
         if last_chunk:
+            if detail is not None:
+                detail["metadata_begin_ns"] = time.perf_counter_ns()
             self.disagg_metadata_buffers.set_buf(req)
+            if detail is not None:
+                detail["metadata_end_ns"] = time.perf_counter_ns()
+                detail["state_begin_ns"] = detail["metadata_end_ns"]
 
             # Most state payloads read token-pool rows and should match the KV
             # range actually materialized on prefill. C128 state is request
@@ -1243,13 +1294,21 @@ class SchedulerDisaggregationPrefillMixin:
             state_indices = [
                 payloads[st]() if st in payloads else None for st in state_types
             ]
+            if detail is not None:
+                detail["state_end_ns"] = time.perf_counter_ns()
 
+        if detail is not None:
+            detail["kv_indices_begin_ns"] = time.perf_counter_ns()
         kv_indices = self.req_to_token_pool.req_to_token[
             req.req_pool_idx, start_idx:end_idx
         ]
         page_indices = kv_to_page_indices(kv_indices, page_size)
+        if detail is not None:
+            detail["kv_indices_end_ns"] = time.perf_counter_ns()
         if not req.disagg_kv_sender.should_send_kv_chunk(len(page_indices), last_chunk):
             return
+        if detail is not None:
+            detail["sender_begin_ns"] = time.perf_counter_ns()
         req.disagg_kv_sender.send(
             page_indices,
             state_indices,

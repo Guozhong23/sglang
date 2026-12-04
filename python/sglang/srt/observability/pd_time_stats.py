@@ -25,6 +25,135 @@ _writer_lock = threading.Lock()
 _writer = None
 _gc_diagnostics = None
 
+# Additional NPU PD diagnostics reuse the ordinary writer and sampling keys.
+LIGHT_PREPARE_NS = 10_000_000
+LIGHT_WORK_NS = 100_000_000
+LIGHT_SAMPLE_MASK = 127
+_PREPARE_DETAIL_KEYS = (
+    "prepare_thread_cpu_begin_ns",
+    "prepare_thread_cpu_end_ns",
+    "metadata_begin_ns",
+    "metadata_end_ns",
+    "state_begin_ns",
+    "state_end_ns",
+    "kv_indices_begin_ns",
+    "kv_indices_end_ns",
+    "sender_begin_ns",
+    "current_forward_iter",
+    "war_mode",
+    "war_forward_iter",
+    "event_record_begin_ns",
+    "event_record_end_ns",
+    "event_before_forward_iter",
+    "event_previous_forward_iter",
+)
+
+
+def light_timing_enabled(server_args):
+    # Evaluated during initialization, not for every phase or scheduler poll.
+    # Batch boundaries below cover the normal/overlap single-stage PD loops.
+    return (
+        server_args.device == "npu"
+        and server_args.pp_size == 1
+        and server_args.enable_request_time_stats_logging
+        and _logger.isEnabledFor(logging.INFO)
+    )
+
+
+class PrefillHostTiming:
+    """One reusable scalar scratchpad; no Req, batch, tensor or Event ownership."""
+
+    def __init__(self, **fields):
+        self.fields = dict(fields, native_tid=threading.get_native_id())
+        self.events = {}
+        self.active = False
+        self.prepare_seq = 0
+        self.forward_iter = self.previous_forward_iter = None
+        self.war_forward_iter = None
+        self.war_mode = "none"
+
+    def begin_batch(self):
+        self.events.clear()
+        self.prepare_seq += 1
+        self.active = True
+        begin = time.perf_counter_ns()
+        cpu_begin = time.thread_time_ns()
+        self.events["prepare_begin_ns"] = begin
+        self.events["prepare_thread_cpu_begin_ns"] = cpu_begin
+
+    def mark(self, name):
+        if self.active:
+            self.events[name] = time.perf_counter_ns()
+
+    def end_prepare(self):
+        if self.active:
+            self.events["prepare_end_ns"] = time.perf_counter_ns()
+            self.events["prepare_thread_cpu_end_ns"] = time.thread_time_ns()
+
+    def finish_batch(self, batch):
+        if not self.active:
+            return
+        end = time.perf_counter_ns()
+        self.events["batch_end_ns"] = end
+        # Filter before constructing a record or copying the scratchpad.
+        if (
+            self.events.get("prepare_end_ns", end)
+            - self.events["prepare_begin_ns"]
+            >= LIGHT_WORK_NS
+            or end - self.events.get("run_batch_begin_ns", end) >= 1_000_000_000
+            or not (self.prepare_seq & LIGHT_SAMPLE_MASK)
+        ):
+            emit(
+                "PDSchedulerStats ",
+                identity(
+                    "prefill",
+                    None,
+                    record="batch_host",
+                    **self.fields,
+                    prepare_seq=self.prepare_seq,
+                    forward_iter=batch.forward_iter if batch is not None else None,
+                    previous_forward_iter=self.previous_forward_iter,
+                    batch_size=len(batch.reqs) if batch is not None else 0,
+                    war_mode=self.war_mode,
+                    war_forward_iter=self.war_forward_iter,
+                    events_ns={
+                        name: value
+                        for name, value in self.events.items()
+                        if "thread_cpu" not in name
+                    },
+                    prepare_thread_cpu_begin_ns=self.events.get(
+                        "prepare_thread_cpu_begin_ns"
+                    ),
+                    prepare_thread_cpu_end_ns=self.events.get(
+                        "prepare_thread_cpu_end_ns"
+                    ),
+                    prepare_thread_cpu_ms=interval_ms(
+                        self.events.get("prepare_thread_cpu_begin_ns"),
+                        self.events.get("prepare_thread_cpu_end_ns"),
+                    ),
+                ),
+            )
+        self.active = False
+        self.events.clear()
+
+    def record_copy_done(self, forward_iter, begin_ns, end_ns):
+        if end_ns - begin_ns >= LIGHT_WORK_NS or not (
+            (forward_iter or 0) & LIGHT_SAMPLE_MASK
+        ):
+            emit(
+                "PDSchedulerStats ",
+                identity(
+                    "prefill",
+                    None,
+                    record="copy_done",
+                    **self.fields,
+                    forward_iter=forward_iter,
+                    current_forward_iter=self.forward_iter,
+                    begin_ns=begin_ns,
+                    end_ns=end_ns,
+                ),
+            )
+
 
 def _drain_at_exit():
     # Best effort only: abnormal termination can lose the last queued records.
@@ -231,8 +360,11 @@ def emit_output_timing(payload, stage, begin_ns, send_begin_ns, end_ns):
 class RequestTiming:
     """Small per-room state shared by scheduler and notification threads."""
 
-    def __init__(self, role, room, **fields):
+    def __init__(self, role, room, *, light=False, **fields):
         self.fields = identity(role, room, **fields)
+        self.light = light
+        self.light_sampled = light and not (int(room) & LIGHT_SAMPLE_MASK)
+        self.forward_iter = None
         self.events = {}
         self.notices = {}
         self.prepare = {}
@@ -257,7 +389,18 @@ class RequestTiming:
             seq = self.chunk_seq
             self.chunk_seq += 1
             prepare = self.prepare.copy()
-        return ChunkTiming(self.fields, seq, prepare, **fields)
+        chunk = ChunkTiming(
+            self.fields,
+            seq,
+            prepare,
+            light=self.light,
+            light_sampled=self.light_sampled,
+            **fields,
+        )
+        if self.light:
+            # Scheduler-owned original, not the immutable worker snapshot.
+            self.prepare["enqueued_ns"] = chunk.events["enqueued"]
+        return chunk
 
     def finish(self, status):
         with self.lock:
@@ -297,11 +440,31 @@ class RequestTiming:
 
 
 class ChunkTiming:
-    def __init__(self, parent_fields, sequence, prepare, **fields):
+    def __init__(
+        self,
+        parent_fields,
+        sequence,
+        prepare,
+        *,
+        light=False,
+        light_sampled=False,
+        **fields,
+    ):
         self.fields = dict(
             parent_fields, record="chunk", chunk_seq=sequence, **prepare, **fields
         )
-        self.events = {"enqueued": time.perf_counter_ns()}
+        enqueued = time.perf_counter_ns()
+        if light and "prepare_thread_cpu_begin_ns" in prepare:
+            # Both endpoints are read by the scheduler, before queue publication.
+            prepare["prepare_thread_cpu_end_ns"] = time.thread_time_ns()
+        self.events = {"enqueued": enqueued}
+        self.light = light
+        self.light_sampled = light_sampled
+        # Reuse the copy already made by RequestTiming.new_chunk.
+        self.host_prepare = prepare if light else None
+        if light:
+            for name in _PREPARE_DETAIL_KEYS:
+                self.fields.pop(name, None)
         self.components = {}
         self.lock = threading.Lock()
 
@@ -356,6 +519,37 @@ class ChunkTiming:
         record["worker_ms"] = interval_ms(
             events.get("worker_begin"), events.get("worker_end")
         )
+        if self.light:
+            prepare = self.host_prepare
+            record["event_wait_ms"] = interval_ms(
+                events.get("event_wait_begin"), events.get("event_wait_end")
+            )
+            record["device_bind_ms"] = interval_ms(
+                events.get("device_bind_begin"), events.get("device_bind_end")
+            )
+            record["prepare_thread_cpu_ms"] = interval_ms(
+                prepare.get("prepare_thread_cpu_begin_ns"),
+                prepare.get("prepare_thread_cpu_end_ns"),
+            )
+            if (
+                self.light_sampled
+                or error is not None
+                or (record["send_prepare_ms"] or 0) >= LIGHT_PREPARE_NS / 1e6
+                or (record["worker_ms"] or 0) >= LIGHT_WORK_NS / 1e6
+            ):
+                record["host_prepare"] = {
+                    name: prepare[name]
+                    for name in _PREPARE_DETAIL_KEYS
+                    if name in prepare
+                }
+            else:
+                for name in (
+                    "device_bind_begin",
+                    "device_bind_end",
+                    "event_wait_begin",
+                    "event_wait_end",
+                ):
+                    events.pop(name, None)
         for groups in components.values():
             for group in groups.values():
                 group["span_ms"] = interval_ms(
@@ -495,9 +689,12 @@ def timed_send_prepare(fn):
     def wrapped(self, req, last_chunk=False, end_idx=None):
         timing = getattr(req.disagg_kv_sender, "pd_timing", None)
         if timing is not None:
+            prepare_begin_ns = time.perf_counter_ns()
+            if timing.light and last_chunk:
+                prepare_cpu_begin_ns = time.thread_time_ns()
             # Captured by new_chunk before putting work on the transfer queue.
             timing.prepare = dict(
-                prepare_begin_ns=time.perf_counter_ns(),
+                prepare_begin_ns=prepare_begin_ns,
                 rid=req.rid,
                 attempt=req.prefill_attempt_count,
                 input_tokens=len(req.origin_input_ids),
@@ -512,7 +709,51 @@ def timed_send_prepare(fn):
                     else "cached_prefix" if end_idx is not None else "middle"
                 ),
             )
-        return fn(self, req, last_chunk=last_chunk, end_idx=end_idx)
+        if timing is None or not timing.light:
+            return fn(self, req, last_chunk=last_chunk, end_idx=end_idx)
+        prepare = timing.prepare
+        if last_chunk:
+            prepare["prepare_thread_cpu_begin_ns"] = prepare_cpu_begin_ns
+        host = self.pd_host_timing
+        prepare["forward_iter"] = timing.forward_iter
+        prepare["current_forward_iter"] = host.forward_iter if host else None
+        prepare["war_mode"] = host.war_mode if host else "unknown"
+        prepare["war_forward_iter"] = host.war_forward_iter if host else None
+        error = None
+        try:
+            return fn(self, req, last_chunk=last_chunk, end_idx=end_idx)
+        except BaseException as exc:
+            error = type(exc).__name__
+            raise
+        finally:
+            end = time.perf_counter_ns()
+            enqueued = prepare.get("enqueued_ns")
+            if last_chunk and enqueued is None:
+                prepare["prepare_thread_cpu_end_ns"] = time.thread_time_ns()
+            # No normal extra row. Keep slow skipped calls and post-enqueue tails,
+            # which cannot be added to a chunk already visible to its worker.
+            if (
+                error is not None
+                or (
+                    enqueued is None
+                    and (
+                        timing.light_sampled
+                        or end - prepare["prepare_begin_ns"] >= LIGHT_PREPARE_NS
+                    )
+                )
+                or (enqueued is not None and end - enqueued >= LIGHT_WORK_NS)
+            ):
+                emit(
+                    "PDTransferStats ",
+                    dict(
+                        timing.fields,
+                        record="prepare_return",
+                        **prepare,
+                        call_end_ns=end,
+                        enqueued=enqueued is not None,
+                        error=error,
+                    ),
+                )
 
     return wrapped
 

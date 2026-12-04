@@ -66,7 +66,10 @@ class TestTransferTiming(unittest.TestCase):
         component = pd.timed_component("kv")(lambda: engine(None, "peer", [], [], []))
         send = pd.timed_send_prepare(lambda self, req, **kw: kw)
         req = NS(disagg_kv_sender=NS(pd_timing=None))
-        with patch.object(pd.time, "perf_counter_ns", side_effect=AssertionError):
+        with (
+            patch.object(pd.time, "perf_counter_ns", side_effect=AssertionError),
+            patch.object(pd.time, "thread_time_ns", side_effect=AssertionError),
+        ):
             self.assertEqual(component(), 7)
             self.assertEqual(send(None, req), {"last_chunk": False, "end_idx": None})
             self.assertIsNone(pd.begin_chunk(None))
@@ -208,6 +211,184 @@ class TestTransferTiming(unittest.TestCase):
             self.assertEqual(chunk.fields["chunk_kind"], kind)
             self.assertEqual(chunk.fields["rid"], "rid")
             self.assertEqual(chunk.fields["prefill_result_ready_ns"], 2_000_000_000)
+
+    def test_light_gate_preserves_other_modes(self):
+        args = NS(device="npu", pp_size=1, enable_request_time_stats_logging=True)
+        with patch.object(pd._logger, "isEnabledFor", return_value=True):
+            self.assertTrue(pd.light_timing_enabled(args))
+            for field, value in (
+                ("device", "cuda"),
+                ("pp_size", 2),
+                ("enable_request_time_stats_logging", False),
+            ):
+                other = NS(**vars(args))
+                setattr(other, field, value)
+                self.assertFalse(pd.light_timing_enabled(other))
+        with patch.object(pd._logger, "isEnabledFor", return_value=False):
+            self.assertFalse(pd.light_timing_enabled(args))
+
+    def light_req(self, room=128):
+        timing = pd.RequestTiming("prefill", room, light=True)
+        timing.forward_iter = 6
+        return timing, NS(
+            disagg_kv_sender=NS(pd_timing=timing),
+            rid="rid",
+            prefill_attempt_count=1,
+            origin_input_ids=[1, 2],
+            cached_tokens=1,
+            time_stats=NS(forward_entry_time=1.0, prefill_finished_time=2.0),
+        )
+
+    def test_final_cpu_ends_before_publication_and_snapshot_stays_immutable(self):
+        timing, req = self.light_req()
+        host = NS(forward_iter=7, war_mode="read_done_event", war_forward_iter=7)
+
+        @pd.timed_send_prepare
+        def send(self, req, **kwargs):
+            timing.prepare["metadata_end_ns"] = 1_500_000
+            chunk = timing.new_chunk()
+            self.observed_cpu_end = chunk.host_prepare["prepare_thread_cpu_end_ns"]
+            # The scheduler may return after the worker consumes this snapshot.
+            timing.prepare["metadata_end_ns"] = 9_000_000
+            return chunk
+
+        scheduler = NS(pd_host_timing=host)
+        with (
+            patch.object(
+                pd.time,
+                "perf_counter_ns",
+                side_effect=[1_000_000, 2_000_000, 3_000_000],
+            ),
+            patch.object(
+                pd.time, "thread_time_ns", side_effect=[10_000, 30_000]
+            ) as cpu,
+        ):
+            chunk = send(scheduler, req, last_chunk=True)
+        self.assertEqual(cpu.call_count, 2)
+        self.assertEqual(scheduler.observed_cpu_end, 30_000)
+        self.assertEqual(self.records, [])
+        with patch.object(pd.time, "thread_time_ns", side_effect=AssertionError):
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(chunk.finish).result(timeout=5)
+        record = self.records[0]
+        self.assertEqual(record["send_prepare_ms"], 1)
+        self.assertEqual(record["prepare_thread_cpu_ms"], 0.02)
+        self.assertEqual(record["forward_iter"], 6)
+        self.assertEqual(record["host_prepare"]["current_forward_iter"], 7)
+        self.assertEqual(record["host_prepare"]["metadata_end_ns"], 1_500_000)
+
+    def test_skipped_and_failed_prepare_keep_their_cpu_endpoint(self):
+        timing, req = self.light_req()
+        for failure in (False, True):
+            with self.subTest(failure=failure):
+
+                @pd.timed_send_prepare
+                def send(self, req, **kwargs):
+                    if failure:
+                        raise ValueError("original failure")
+                    return 17
+
+                with patch.object(
+                    pd.time, "thread_time_ns", side_effect=[10, 20]
+                ) as cpu:
+                    if failure:
+                        with self.assertRaisesRegex(ValueError, "original failure"):
+                            send(NS(pd_host_timing=None), req, last_chunk=True)
+                    else:
+                        self.assertEqual(
+                            send(NS(pd_host_timing=None), req, last_chunk=True), 17
+                        )
+                self.assertEqual(cpu.call_count, 2)
+                record = self.records[-1]
+                self.assertEqual(record["record"], "prepare_return")
+                self.assertFalse(record["enqueued"])
+                self.assertEqual(record["prepare_thread_cpu_end_ns"], 20)
+                self.assertEqual(record["error"], "ValueError" if failure else None)
+
+    def test_batch_sampling_reuses_scratchpad_without_idle_clock_reads(self):
+        host = pd.PrefillHostTiming(tp_rank=0)
+        batch = NS(forward_iter=5, reqs=[object()])
+        for sequence in (1, 128):
+            host.prepare_seq = sequence - 1
+            with (
+                patch.object(
+                    pd.time,
+                    "perf_counter_ns",
+                    side_effect=[1_000_000, 2_000_000, 3_000_000, 4_000_000],
+                ),
+                patch.object(
+                    pd.time, "thread_time_ns", side_effect=[10_000, 30_000]
+                ) as cpu,
+            ):
+                host.begin_batch()
+                host.end_prepare()
+                host.finish_batch(batch)
+            self.assertEqual(cpu.call_count, 2)
+            self.assertFalse(host.active)
+            self.assertEqual(host.events, {})
+            self.assertEqual(len(self.records), int(sequence == 128))
+        record = self.records[0]
+        self.assertEqual(record["prepare_thread_cpu_ms"], 0.02)
+        self.assertNotIn("prepare_thread_cpu_begin_ns", record["events_ns"])
+        with (
+            patch.object(pd.time, "perf_counter_ns", side_effect=AssertionError),
+            patch.object(pd.time, "thread_time_ns", side_effect=AssertionError),
+        ):
+            host.mark("idle")
+            host.end_prepare()
+            host.finish_batch(None)
+
+    def test_worker_observes_existing_event_once_without_cpu_timing(self):
+        timing, _ = self.light_req()
+        chunk = NS(room=128, pd_timing=timing.new_chunk(), is_last_chunk=True)
+        wait_event = chunk.wait_event = NS(synchronize=Mock())
+        set_device = Mock()
+        ns = source_functions(
+            SRT / "disaggregation/mooncake/conn.py",
+            {"transfer_worker"},
+            {
+                "TimingExecutor": pd.TimingExecutor,
+                "begin_chunk": pd.begin_chunk,
+                "end_chunk": pd.end_chunk,
+                "threading": threading,
+                "time": pd.time,
+                "KVPoll": NS(Failed=0, Success=4),
+                "torch": NS(get_device_module=lambda device: NS(set_device=set_device)),
+                "logger": Mock(),
+            },
+            "MooncakeKVManager",
+        )
+        mgr = NS(
+            pd_timings={},
+            pd_light_timing=True,
+            enable_trace=False,
+            enable_staging=False,
+            request_status={128: 3},
+            transfer_infos={128: {"d": NS(is_dummy=True, room=128)}},
+            req_to_decode_prefix_len={},
+            attn_tp_rank=0,
+            pp_size=1,
+            attn_cp_size=1,
+            pp_rank=0,
+            attn_cp_rank=0,
+            server_args=NS(device="npu"),
+            kv_args=NS(gpu_id=0),
+        )
+        mgr.update_status = mgr.request_status.__setitem__
+        mgr.check_status = mgr.request_status.__getitem__
+        work_queue = NS(get=Mock(side_effect=[chunk, KeyboardInterrupt]))
+        with patch.object(pd.time, "thread_time_ns", side_effect=AssertionError):
+            with self.assertRaises(KeyboardInterrupt):
+                ns["transfer_worker"](mgr, work_queue, Mock())
+        set_device.assert_called_once_with(0)
+        wait_event.synchronize.assert_called_once_with()
+        record = self.records[0]
+        self.assertEqual(record["real_peer_count"], 0)
+        self.assertEqual(record["dummy_peer_count"], 1)
+        self.assertEqual(record["event_wait_tid"], record["worker_tid"])
+        self.assertGreaterEqual(record["event_wait_ms"], 0)
+        self.assertGreaterEqual(record["device_bind_ms"], 0)
+        self.assertEqual(mgr.request_status[128], 4)
 
     def test_ascend_flat_and_per_layer_native_calls_are_both_timed(self):
         ns = {
