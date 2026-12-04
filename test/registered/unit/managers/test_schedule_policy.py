@@ -2,7 +2,8 @@ import unittest
 from array import array
 from unittest.mock import patch
 
-from sglang.srt.managers.schedule_batch import Req
+from sglang.srt.managers.prefill_prefix_wait import PrefillPrefixWait
+from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
@@ -22,6 +23,82 @@ def _make_req(rid, origin_input_text, origin_input_ids, sampling_params=None, **
         sampling_params,
         **kwargs,
     )
+
+
+class TestPrefillPrefixWait(CustomTestCase):
+    def make_req(self, rid, tokens, hit=0, end=None, namespace=None):
+        req = _make_req(rid, "", tokens, extra_key=namespace)
+        req._refresh_fill_ids()
+        req.prefix_indices = req.prefix_indices.new_empty((hit,))
+        req.set_extend_range(hit, len(tokens) if end is None else end)
+        return req
+
+    def test_only_new_pages_within_committed_chunk_count(self):
+        tracker = PrefillPrefixWait(min_pages=2, page_size=128, is_bigram=False)
+        tracker.begin_pass()
+        leader = self.make_req("leader", range(1000), hit=256, end=640)
+        follower = self.make_req("follower", [*range(800), 9999], hit=384)
+        follower.prefix_cache_stats = {}
+        tracker.admit(leader)
+
+        # A legal limit of 639 leaves only one reusable page beyond the hit.
+        self.assertFalse(tracker.should_defer(follower, raw_limit=639))
+        self.assertTrue(tracker.should_defer(follower, raw_limit=800))
+        self.assertEqual(
+            follower.prefix_cache_stats["prefix_wait"]["predicted_hit_tokens"], 640
+        )
+        tracker.checkpoint(leader, tracker.pass_id)
+        self.assertFalse(tracker.should_defer(follower, raw_limit=800))
+
+    def test_bigram_boundary_and_namespace(self):
+        tracker = PrefillPrefixWait(min_pages=1, page_size=4, is_bigram=True)
+        tracker.begin_pass()
+        tracker.admit(self.make_req("leader", range(12), namespace="a"))
+        follower = self.make_req("follower", range(12), hit=4, namespace="a")
+        other = self.make_req("other", range(12), hit=4, namespace="b")
+        self.assertFalse(tracker.should_defer(other, raw_limit=9))
+        self.assertFalse(tracker.should_defer(follower, raw_limit=8))
+        self.assertTrue(tracker.should_defer(follower, raw_limit=9))
+
+    def test_expiry_cannot_restart_wait_on_a_new_segment(self):
+        tracker = PrefillPrefixWait(min_pages=1, page_size=4, is_bigram=False)
+        tracker.begin_pass()
+        leader = self.make_req("leader", range(16), end=8)
+        follower = self.make_req("follower", range(16))
+        tracker.admit(leader)
+        self.assertTrue(tracker.should_defer(follower, raw_limit=15))
+        tracker.begin_pass()
+        self.assertTrue(tracker.should_defer(follower, raw_limit=15))
+        tracker.begin_pass()
+        leader.set_extend_range(8, 16)
+        tracker.admit(leader)
+        self.assertFalse(tracker.should_defer(follower, raw_limit=15))
+        fresh = self.make_req("fresh", range(16))
+        self.assertTrue(tracker.should_defer(fresh, raw_limit=15))
+        tracker.forget(leader)
+        self.assertFalse(tracker.should_defer(fresh, raw_limit=15))
+
+    def test_late_overlap_result_only_releases_its_own_chunk(self):
+        tracker = PrefillPrefixWait(min_pages=1, page_size=4, is_bigram=False)
+        tracker.begin_pass()
+        leader = self.make_req("leader", range(17), end=8)
+        tracker.admit(leader)
+        previous_batch = ScheduleBatch(
+            reqs=[leader], prefill_prefix_wait_pass=tracker.pass_id
+        ).copy()
+
+        tracker.begin_pass()
+        leader.set_extend_range(8, 16)
+        tracker.admit(leader)
+        followers = [self.make_req(name, range(17), hit=8) for name in ("b", "c")]
+        for req in followers:
+            self.assertTrue(tracker.should_defer(req, raw_limit=16))
+        tracker.checkpoint(leader, previous_batch.prefill_prefix_wait_pass)
+        for req in followers:
+            self.assertTrue(tracker.is_waiting(req))
+        tracker.checkpoint(leader, tracker.pass_id)
+        for req in followers:
+            self.assertFalse(tracker.should_defer(req, raw_limit=16))
 
 
 class TestSchedulePolicyHRRN(CustomTestCase):

@@ -158,12 +158,20 @@ class RadixKey:
                 f"{self.extra_key=} != {other.extra_key=}"
             )
 
-    def match(self, other: RadixKey, page_size: int = 1) -> int:
-        """Logical-unit prefix length shared with ``other``. Result is rounded down to ``page_size``."""
+    def match(
+        self,
+        other: RadixKey,
+        page_size: int = 1,
+        *,
+        max_raw_tokens: Optional[int] = None,
+    ) -> int:
+        """Shared logical units, page-aligned, within an optional raw-token horizon."""
         self._check_compatible(other)
         t0, t1 = self.token_ids, other.token_ids
         assert type(t0) is type(t1), (type(t0), type(t1))
         n = min(len(t0), len(t1))
+        if max_raw_tokens is not None:
+            n = max(0, min(n, max_raw_tokens))
 
         # Exponential search for the first diverging token: gallop in doubling
         # windows (one C-level slice compare each), then binary-search the window

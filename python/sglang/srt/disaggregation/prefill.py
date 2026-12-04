@@ -539,6 +539,15 @@ class SchedulerDisaggregationPrefillMixin:
         running_batch: ScheduleBatch,
         last_batch: Optional[ScheduleBatch],
     ) -> NextBatchPlan:
+        prefix_wait = self.prefill_prefix_wait
+        sample_prefix_wait = (
+            prefix_wait is not None
+            and self.pd_host_timing is not None
+            and (self.chunked_req is not None or bool(self.waiting_queue))
+            and self.pd_host_timing.sample_prefix_wait_pass()
+        )
+        if prefix_wait is not None:
+            prefix_wait.begin_pass(sample_stats=sample_prefix_wait)
         self.process_pending_chunked_abort()
 
         # HACK (byronhsu): reset the batch_is_full flag because we never enter update_running_batch which resets it
@@ -549,8 +558,20 @@ class SchedulerDisaggregationPrefillMixin:
 
         self.process_prefill_chunk(last_batch=last_batch, running_batch=running_batch)
 
+        if sample_prefix_wait:
+            plan_begin_ns = time.perf_counter_ns()
+            plan_cpu_begin_ns = time.thread_time_ns()
         prefill_plan = self.get_new_batch_prefill(running_batch)
         batch = prefill_plan.batch_to_run
+        if sample_prefix_wait:
+            # Record local admission before DP synchronization can add an idle batch.
+            self.pd_host_timing.record_prefix_wait_pass(
+                prefix_wait.pass_id,
+                prefix_wait.pass_stats,
+                len(batch.reqs) if batch is not None else 0,
+                plan_begin_ns,
+                plan_cpu_begin_ns,
+            )
         running_batch = prefill_plan.running_batch
         batch = self.dp_attn_adapter.maybe_prepare_mlp_sync_batch(batch)
 
@@ -747,6 +768,10 @@ class SchedulerDisaggregationPrefillMixin:
 
                 req.output_ids.append(next_token_id)
                 maybe_cache_unfinished_req(req, self.tree_cache)
+                if batch.prefill_prefix_wait_pass is not None:
+                    self.prefill_prefix_wait.checkpoint(
+                        req, batch.prefill_prefix_wait_pass
+                    )
                 self.disagg_prefill_inflight_queue.append(req)
                 if self.spec_algorithm.is_eagle() and draft_input is not None:
                     req.output_topk_p = draft_input.topk_p[i]
@@ -1008,6 +1033,8 @@ class SchedulerDisaggregationPrefillMixin:
         return transferred_rids
 
     def handle_bootstrap_failure(self: Scheduler, req: Req) -> None:
+        if self.prefill_prefix_wait is not None:
+            self.prefill_prefix_wait.forget(req)
         error_message = (
             f"Prefill bootstrap failed for request rank={self.ps.tp_rank} "
             f"{req.rid=} {req.bootstrap_room=}"
@@ -1079,6 +1106,15 @@ class SchedulerDisaggregationPrefillMixin:
         if (req := self.chunked_req) is not None:
             chunked_req_to_exclude.add(req)
             maybe_cache_unfinished_req(req, self.tree_cache, chunked=True)
+            # A parked chunk can reach this hook again without a new forward.
+            if (
+                last_batch is not None
+                and last_batch.prefill_prefix_wait_pass is not None
+                and req in last_batch.reqs
+            ):
+                self.prefill_prefix_wait.checkpoint(
+                    req, last_batch.prefill_prefix_wait_pass
+                )
 
             if not self.check_bootstrap(req):
                 if is_aborted(req):
@@ -1318,6 +1354,8 @@ class SchedulerDisaggregationPrefillMixin:
 
     def optimistic_release_and_requeue(self: Scheduler, req: Req) -> None:
         """Release KV cache and requeue an optimistic prefill request."""
+        if self.prefill_prefix_wait is not None:
+            self.prefill_prefix_wait.forget(req)
         max_attempts = get_disagg().optimistic_prefill_attempts
         maybe_cache_unfinished_req(req, self.tree_cache)
         release_kv_cache(req, self.tree_cache)

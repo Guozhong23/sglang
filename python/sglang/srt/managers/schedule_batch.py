@@ -1268,7 +1268,8 @@ class Req(ReqDllmMixin):
         self,
         tree_cache: Optional[BasePrefixCache] = None,
         cow_mamba: Optional[bool] = None,
-    ):
+    ) -> Optional[int]:
+        """Refresh input and cache state and return the raw-token lookup limit."""
         if self.is_dllm():
             self._init_fill_ids_for_dllm()
             self.determine_dllm_phase()
@@ -1381,6 +1382,7 @@ class Req(ReqDllmMixin):
                     self.multimodal_inputs.mrope_positions, len(self.output_ids)
                 )
             )
+        return key_limit
 
     def _compute_max_prefix_len(self, input_len: int) -> int:
         # NOTE: the matched length is at most 1 less than the input length to enable logprob computation
@@ -2011,6 +2013,8 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
     dp_cooperation_info: Optional[DPCooperationInfo] = None
     prefill_stats: Optional[PrefillStats] = None
     forward_iter: Optional[int] = None
+    # Identify the admitted prefix segments when overlap processes this batch later.
+    prefill_prefix_wait_pass: Optional[int] = None
     launch_ts: Optional[float] = None
 
     # === GPU tensors crossing to ForwardBatch (clone targets for stream isolation) ===
@@ -3247,6 +3251,7 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
             prefill_stats=self.prefill_stats,
             fpm_start_time=self.fpm_start_time,
             forward_iter=self.forward_iter,
+            prefill_prefix_wait_pass=self.prefill_prefix_wait_pass,
             launch_ts=self.launch_ts,
             extend_num_tokens=self.extend_num_tokens,
         )

@@ -68,6 +68,7 @@ class PrefillHostTiming:
         self.events = {}
         self.active = False
         self.prepare_seq = 0
+        self.prefix_wait_seq = 0
         self.forward_iter = self.previous_forward_iter = None
         self.war_forward_iter = None
         self.war_mode = "none"
@@ -135,6 +136,32 @@ class PrefillHostTiming:
             )
         self.active = False
         self.events.clear()
+
+    def sample_prefix_wait_pass(self):
+        # A planning pass with waiting work can end without calling begin_batch().
+        self.prefix_wait_seq += 1
+        return not (self.prefix_wait_seq & LIGHT_SAMPLE_MASK)
+
+    def record_prefix_wait_pass(
+        self, pass_id, stats, batch_size, plan_begin_ns, plan_cpu_begin_ns
+    ):
+        plan_wall_ns = time.perf_counter_ns() - plan_begin_ns
+        plan_thread_cpu_ns = time.thread_time_ns() - plan_cpu_begin_ns
+        emit(
+            "PDSchedulerStats ",
+            identity(
+                "prefill",
+                None,
+                record="prefix_wait_pass",
+                **self.fields,
+                pass_id=pass_id,
+                batch_size=batch_size,
+                empty_plan=batch_size == 0,
+                plan_wall_ns=plan_wall_ns,
+                plan_thread_cpu_ns=plan_thread_cpu_ns,
+                **stats,
+            ),
+        )
 
     def record_copy_done(self, forward_iter, begin_ns, end_ns):
         if end_ns - begin_ns >= LIGHT_WORK_NS or not (

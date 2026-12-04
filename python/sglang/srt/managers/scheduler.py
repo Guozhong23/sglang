@@ -25,7 +25,7 @@ from collections import deque
 from contextlib import contextmanager, nullcontext
 from functools import partial
 from http import HTTPStatus
-from typing import Any, Deque, Dict, List, Optional, Tuple, Union
+from typing import Any, Deque, Dict, Iterable, List, Optional, Tuple, Union
 
 from sglang.srt.runtime_context import (
     get_device,
@@ -187,6 +187,7 @@ from sglang.srt.managers.prefill_delayer import (
     PrefillDelayer,
     PrefillDelayerSinglePassExecutor,
 )
+from sglang.srt.managers.prefill_prefix_wait import PrefillPrefixWait
 from sglang.srt.managers.rust_server import RustServer
 from sglang.srt.managers.schedule_batch import (
     FINISH_ABORT,
@@ -387,6 +388,8 @@ class Scheduler(
     SchedulerMlxOverlapMixin,
 ):
     """A scheduler that manages a tensor parallel GPU worker."""
+
+    prefill_prefix_wait: Optional[PrefillPrefixWait] = None
 
     def __init__(
         self,
@@ -1252,6 +1255,34 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
+        min_pages = get_disagg().disagg_prefill_prefix_wait_min_pages
+        if min_pages and self.disaggregation_mode == DisaggregationMode.PREFILL:
+            from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
+
+            if (
+                isinstance(self.tree_cache, UnifiedRadixCache)
+                and not self.tree_cache.disable
+                and not self.tree_cache.supports_mamba()
+                and self.ps.pp_size == 1
+                and not self.enable_hierarchical_cache
+                and not self.enable_hicache_storage
+                and not get_memory().enable_flexkv
+                and not self.enable_hisparse
+                and not self.enable_priority_preemption
+                and self.dllm_config is None
+                and not envs.SGLANG_RADIX_FORCE_MISS.get()
+            ):
+                self.prefill_prefix_wait = PrefillPrefixWait(
+                    min_pages,
+                    self.tree_cache.page_size,
+                    self.tree_cache.tree_core.is_eagle,
+                )
+            elif self.ps.tp_rank == 0:
+                logger.warning(
+                    "Disabling prefill prefix wait: it requires device-only Unified "
+                    "Full or Full/SWA radix caching with PP=1, ordinary prefill, "
+                    "and priority preemption and forced cache misses disabled."
+                )
         self.pd_light_timing = light_timing_enabled(self.server_args) and (
             self.disaggregation_mode
             in (DisaggregationMode.PREFILL, DisaggregationMode.DECODE)
@@ -2749,6 +2780,8 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
+            if self.prefill_prefix_wait is not None and req.retracted_stain:
+                self.prefill_prefix_wait.forget(req)
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
@@ -2974,6 +3007,8 @@ class Scheduler(
             return
 
         prepare_abort(req, "Aborted")
+        if self.prefill_prefix_wait is not None:
+            self.prefill_prefix_wait.forget(req)
         req.time_stats.trace_ctx.abort(abort_info={"reason": "Aborted"})
         req.to_finish = None
         if self.disaggregation_mode == DisaggregationMode.PREFILL:
@@ -3313,15 +3348,28 @@ class Scheduler(
             mixed_decode_kv_tokens=self._welm_mixed_decode_kv_tokens(running_batch),
         )
 
+        prefix_wait = self.prefill_prefix_wait
         if self.chunked_req is not None:
-            self.chunked_req.init_next_round_input()
+            chunked_req = self.chunked_req
+            chunked_req.init_next_round_input()
+            reservable_reqs: Iterable[Req] = self.waiting_queue
+            if prefix_wait is not None:
+                reservable_reqs = (
+                    req for req in self.waiting_queue if not prefix_wait.is_waiting(req)
+                )
             adder.chunked_req_limit = self.policy.shortest_prefill_chunk_limit(
-                self.chunked_req,
-                self.waiting_queue,
+                chunked_req,
+                reservable_reqs,
                 adder.rem_chunk_tokens or 0,
                 self.page_size,
             )
-            self.chunked_req = adder.add_chunked_req(self.chunked_req)
+            self.chunked_req = adder.add_chunked_req(chunked_req)
+            if (
+                prefix_wait is not None
+                and adder.can_run_list
+                and adder.can_run_list[-1] is chunked_req
+            ):
+                prefix_wait.admit(chunked_req)
 
         if self.enable_lora:
             running_loras = {
@@ -3370,12 +3418,21 @@ class Scheduler(
                 if loaded_tokens > 0:
                     req.storage_hit_length = loaded_tokens
 
-            req.init_next_round_input(self.tree_cache)
+            raw_limit = req.init_next_round_input(self.tree_cache)
+            if prefix_wait is not None and prefix_wait.should_defer(req, raw_limit):
+                continue
             res = adder.add_one_req(
                 req,
                 has_chunked_req=(self.chunked_req is not None),
                 truncation_align_size=self.truncation_align_size,
             )
+            # The adder can accept this request and report exhausted budget together.
+            if (
+                prefix_wait is not None
+                and adder.can_run_list
+                and adder.can_run_list[-1] is req
+            ):
+                prefix_wait.admit(req)
 
             if self.enable_lora:
                 running_loras.add(req.lora_id)
@@ -3410,6 +3467,9 @@ class Scheduler(
 
         if mamba_allocator is not None:
             mamba_allocator.alloc_group_end()
+
+        if prefix_wait is not None and prefix_wait.pass_stats is not None:
+            prefix_wait.pass_stats["remaining_chunk_tokens"] = adder.rem_chunk_tokens
 
         # Update waiting queue
         can_run_list: List[Req] = adder.can_run_list
@@ -3446,6 +3506,8 @@ class Scheduler(
             self.spec_algorithm,
             chunked_req=self.chunked_req,
         )
+        if prefix_wait is not None:
+            new_batch.prefill_prefix_wait_pass = prefix_wait.pass_id
         if host_timing is not None:
             host_timing.mark("batch_init_end_ns")
 
@@ -4327,6 +4389,8 @@ class Scheduler(
             self.cur_batch_for_debug = None
             self.last_batch = None
             self.tree_cache.reset()
+            if self.prefill_prefix_wait is not None:
+                self.prefill_prefix_wait.reset()
             self.req_to_token_pool.clear()
             self.token_to_kv_pool_allocator.clear()
             self.grammar_manager.clear()
@@ -4525,6 +4589,8 @@ class Scheduler(
             # This only works for requests that have not started anything.
             # We still need to send something back to TokenizerManager to clean up the state.
             req = self.waiting_queue.pop(i)
+            if self.prefill_prefix_wait is not None:
+                self.prefill_prefix_wait.forget(req)
             if self.enable_hicache_storage:
                 # to release prefetch events associated with the request
                 self.tree_cache.release_aborted_request(req.rid)
@@ -4641,6 +4707,8 @@ class Scheduler(
                 # The request will still run one decode forward pass.
                 # Then we reuse all existing code to clean up the KV cache allocation.
                 logger.debug(f"Abort running request. {req.rid=}")
+                if self.prefill_prefix_wait is not None:
+                    self.prefill_prefix_wait.forget(req)
                 req.to_finish = FINISH_ABORT()
 
     def _pause_engine(self) -> Tuple[List[Req], int]:
