@@ -1536,15 +1536,14 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             and forward_batch.welm_prefill_graph.pad_mirror
             and forward_batch.welm_prefill_graph_phase == "mirror"
         ):
-            # Prompt's TP-local token count is not a request mask (Bcap can
-            # exceed Tcap). Keep the DP caller's segmented request mask; the
-            # existing non-DP path has no caller mask and uses legal dummy routes.
+            # Both MoE TP and local EP process all physical Bcap rows with
+            # legal routes. Prompt's TP-local token count is not a request
+            # mask (Bcap can even exceed Tcap). Dummy outputs are trimmed
+            # before the eager LM head; Flash has its own request mask.
             num_token_non_padded = None
+            valid_row_mask = None
         if use_welm_prefill_megamoe:
-            if (
-                forward_batch.welm_prefill_graph is not None
-                and valid_row_mask is None
-            ):
+            if forward_batch.welm_prefill_graph is not None:
                 # The CPU real-row count belongs to the capture dummy. Use
                 # the refreshed device scalar for every replay in this bucket.
                 valid_row_mask = (
@@ -4714,14 +4713,6 @@ class Qwen2MoeDecoderLayer(nn.Module):
 
     def prepare_graph_mirror_input(self, hidden_states, residual, batch, indices):
         """Run first-consumer norm/AG in T space, select a fixed Bmax handoff."""
-        if self._welm_dp_executor is not None:
-            return self._welm_dp_executor.prepare_graph_mirror_input(
-                layer=self,
-                hidden_states=hidden_states,
-                residual=residual,
-                forward_batch=batch,
-                indices=indices,
-            )
         after_norm = self.ppln and self.layer_id not in self.prenorm_layer_idx
         scattered = self._use_npu_prefill_deepep_scattered(hidden_states, batch)
         if scattered:

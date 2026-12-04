@@ -801,21 +801,17 @@ class WelmDpAttentionExecutor:
                 (active_view, WelmMoeTransport.EXPLICIT_AG_LOCAL_SORT_EP_AR)
             )
         elif has_ordinary_prefill:
-            # Split BCG owns independent T and B layouts. In particular the
-            # Mirror FULL slot need not be divisible by attention-TP.
-            phase = forward_batch.welm_prefill_graph_phase
-            if phase != "mirror":
-                requirements.append(
+            requirements.append(
+                (
+                    row_layout.current,
                     (
-                        row_layout.current,
-                        (
-                            WelmMoeTransport.DEEPEP_NORMAL_AG_SCATTERED
-                            if plan.has_moe_ep
-                            else WelmMoeTransport.DP_GATHER_TP_MOE
-                        ),
-                    )
+                        WelmMoeTransport.DEEPEP_NORMAL_AG_SCATTERED
+                        if plan.has_moe_ep
+                        else WelmMoeTransport.DP_GATHER_TP_MOE
+                    ),
                 )
-            if enable_kv_mirror and phase != "prompt":
+            )
+            if enable_kv_mirror:
                 if row_layout.request is None:
                     raise RuntimeError(
                         "WeLMv4 mirror prefill requires request-row metadata"
@@ -921,17 +917,6 @@ class WelmDpAttentionExecutor:
             has_ordinary_prefill=has_ordinary_prefill,
             enable_kv_mirror=enable_kv_mirror,
         )
-        graph = forward_batch.welm_prefill_graph
-        split_first = bool(
-            mirror_transition
-            and graph is not None
-            and graph.prune
-            and forward_batch.welm_prefill_graph_phase == "mirror"
-        )
-        if split_first:
-            # Prompt already normalized, gathered and selected Bmax tails.
-            # Owner-partial residual values still occupy a FULL request layout.
-            input_is_scattered = False
         # Source/imitated layers execute ordinary full attention and only
         # publish extra K/V.  Consumer layers alone keep the mirror-specific
         # query/layout path and are excluded from FP8 hidden-row transport.
@@ -974,15 +959,14 @@ class WelmDpAttentionExecutor:
                 )
                 hidden_states = pre_norm_state.hidden_states
                 residual = pre_norm_state.residual
-            if not split_first:
-                hidden_states, residual = self._prepare_attention_input(
-                    layer=layer,
-                    hidden_states=hidden_states,
-                    residual=residual,
-                    input_is_scattered=input_is_scattered,
-                    defer_hidden_all_gather=defer_hidden_all_gather,
-                    use_npu_native_norm=layer.use_npu_native_norm(forward_batch),
-                )
+            hidden_states, residual = self._prepare_attention_input(
+                layer=layer,
+                hidden_states=hidden_states,
+                residual=residual,
+                input_is_scattered=input_is_scattered,
+                defer_hidden_all_gather=defer_hidden_all_gather,
+                use_npu_native_norm=layer.use_npu_native_norm(forward_batch),
+            )
             state = WelmDpLayerState(
                 hidden_states=hidden_states,
                 residual=residual,
@@ -994,7 +978,7 @@ class WelmDpAttentionExecutor:
                 ),
                 row_layout=row_layout,
             )
-            if mirror_transition and not split_first:
+            if mirror_transition:
                 state, mirror_row_indices = self._prepare_first_mirror_query(
                     state=state,
                     forward_batch=forward_batch,
@@ -1075,9 +1059,6 @@ class WelmDpAttentionExecutor:
                 mirror_transition=mirror_transition,
                 mirror_row_indices=mirror_row_indices,
                 input_is_reduce_scattered=oproj_output_is_reduce_scattered,
-                mirror_residual_is_partial=(
-                    split_first and graph.mirror_residual_is_partial
-                ),
             )
         else:
             # Eager idle only.  Skip norm/attention entirely and reuse the
@@ -1277,49 +1258,6 @@ class WelmDpAttentionExecutor:
             )
         return hidden_states, residual
 
-    def prepare_graph_mirror_input(
-        self,
-        *,
-        layer: Any,
-        hidden_states: torch.Tensor,
-        residual: Optional[torch.Tensor],
-        forward_batch: "ForwardBatch",
-        indices: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, bool]:
-        """Normalize in T space and select a fixed Bmax graph handoff."""
-        plan = self.runner_plan
-        prompt_view = forward_batch.welm_dp_moe_row_layout.current
-        input_is_scattered = self._input_is_scattered(
-            layer_id=layer.layer_id,
-            has_ordinary_prefill=True,
-            enable_kv_mirror=True,
-            use_decode_ll_rs_ag=False,
-        )
-        hidden_states, residual = self._prepare_attention_input(
-            layer=layer,
-            hidden_states=hidden_states,
-            residual=residual,
-            input_is_scattered=input_is_scattered,
-            defer_hidden_all_gather=False,
-            use_npu_native_norm=layer.use_npu_native_norm(forward_batch),
-        )
-        if hidden_states.shape[0] != prompt_view.local_slot_rows:
-            raise RuntimeError("WeLM graph handoff must cover its local Prompt slot")
-        if input_is_scattered:
-            # The normalized hidden is gathered, but the FP32 residual remains
-            # on its owner shard until the first Mirror layer finishes attention.
-            residual = layer._build_kv_mirror_residual_partial(
-                residual,
-                indices,
-                prompt_local_rows=prompt_view.local_slot_rows // plan.attn_tp_size,
-                mirror_num_real_rows=indices.numel(),
-                mirror_num_padded_rows=indices.numel(),
-                tp_rank=plan.attn_tp_rank,
-            )
-        else:
-            residual = residual.index_select(0, indices)
-        return hidden_states.index_select(0, indices), residual, input_is_scattered
-
     def _prepare_first_mirror_query(
         self,
         *,
@@ -1431,7 +1369,6 @@ class WelmDpAttentionExecutor:
         mirror_transition: bool,
         mirror_row_indices: Optional[torch.Tensor],
         input_is_reduce_scattered: bool = False,
-        mirror_residual_is_partial: bool = False,
     ) -> WelmDpLayerState:
         plan = self.runner_plan
         if batch_plan.moe_transport.uses_scattered_rows:
@@ -1477,10 +1414,7 @@ class WelmDpAttentionExecutor:
                     attn_output, attn_tp_group=plan.attn_tp_group
                 )
             residual = state.residual
-            if mirror_residual_is_partial:
-                assert residual is not None
-                residual = plan.attn_tp_group.all_reduce(residual.contiguous())
-            elif mirror_transition and state.residual_layout is WelmDpLayout.EP_SCATTERED:
+            if mirror_transition and state.residual_layout is WelmDpLayout.EP_SCATTERED:
                 assert residual is not None
                 if mirror_row_indices is not None:
                     residual = welm_reconstruct_attn_scattered_residual_rows(
@@ -1602,21 +1536,13 @@ class WelmDpAttentionExecutor:
                 # including idle participants. Never select by local real rows.
                 and megamoe.meets_prefill_threshold(active_view.local_slot_rows)
             )
-            dp_prompt_graph = bool(
-                plan.role is WelmRunnerRole.TARGET_DP
-                and forward_batch.welm_prefill_graph is not None
-                and forward_batch.welm_prefill_graph_phase == "prompt"
-            )
             use_megamoe = (
                 megamoe_length_matched
-                and (
-                    forward_batch.welm_dp_all_active_ordinary_prefill
-                    or dp_prompt_graph
-                )
+                and forward_batch.welm_dp_all_active_ordinary_prefill
                 and megamoe.can_run(active_view.local_slot_rows // plan.attn_tp_size)
             )
             megamoe_num_valid_rows = None
-            if use_megamoe and not dp_prompt_graph:
+            if use_megamoe:
                 # Use the row view, not generic num_token_non_padded_cpu: the
                 # latter can count fabricated idle tokens as real after sync.
                 megamoe_num_valid_rows = megamoe.local_valid_rows(
@@ -1630,10 +1556,6 @@ class WelmDpAttentionExecutor:
             else:
                 state.hidden_states.masked_fill_(invalid_mask[:, None], 0)
                 state.residual.masked_fill_(invalid_mask[:, None], 0)
-                if use_megamoe:
-                    # A captured CPU count describes capacity, not live rows.
-                    # The existing GPU mask handles idle and mixed shards alike.
-                    megamoe_num_valid_rows = state.hidden_states.shape[0]
             original_mode = forward_batch._original_forward_mode
             if original_mode is None:
                 original_mode = forward_batch.forward_mode
@@ -1656,7 +1578,7 @@ class WelmDpAttentionExecutor:
                 allow_inplace_expert_shared_merge=True,
             )
             state.hidden_states = self._store_final_components(layer, mlp_output)
-            if use_megamoe and not dp_prompt_graph:
+            if use_megamoe:
                 if megamoe_num_valid_rows < state.hidden_states.shape[0]:
                     state.hidden_states[megamoe_num_valid_rows:].zero_()
             elif mask_moe_output:

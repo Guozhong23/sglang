@@ -24,11 +24,7 @@ from sglang.srt.model_executor.cuda_graph_config import (
     check_cuda_graph_backend,
     cuda_graph_fully_disabled,
 )
-from sglang.srt.model_executor.forward_batch_info import (
-    ForwardMode,
-    get_required_capture_hidden_mode,
-    get_server_return_hidden_states_mode,
-)
+from sglang.srt.model_executor.forward_batch_info import ForwardMode
 from sglang.srt.observability.metrics_collector import DPCooperationInfo
 from sglang.srt.runtime_context import get_parallel, get_schedule
 from sglang.srt.server_args import ServerArgs
@@ -143,7 +139,6 @@ class MLPSyncBatchInfo:
         device,
         group: torch.distributed.ProcessGroup,
         use_all_reduce: bool = False,
-        classify_welm_round: bool = False,
     ):
         local_info_tensor = self._get_local_tensor(device=device)
         fallback_tensor = self._get_fallback_tensor(device=device)
@@ -204,7 +199,7 @@ class MLPSyncBatchInfo:
         self.can_run_decode_cuda_graph = bool(cpu_data[:, 2].min().item())
         self.is_extend_in_batch = bool(cpu_data[:, 3].max().item())
         self.can_run_prefill_cuda_graph = bool(cpu_data[:, 6].min().item())
-        if classify_welm_round or _ENABLE_WELM_MEGAMOE:
+        if _ENABLE_WELM_MEGAMOE:
             # Reuse the existing CPU payload; OR(is_extend) cannot distinguish
             # prefill+idle from prefill+decode. No additional collective/D2H.
             active_modes = [
@@ -315,78 +310,29 @@ def prepare_mlp_sync_batch_raw(
     prefill_graph_runner = (
         model_runner.prefill_cuda_graph_runner if breakable_prefill else None
     )
-    welm_prefill_adapter = getattr(prefill_graph_runner, "welm_adapter", None)
-    if (
-        welm_target_dp
-        and welm_prefill_adapter is not None
-        and welm_prefill_adapter.dp_enabled
-        and local_batch is not None
-        and not local_batch.forward_mode.is_idle()
-    ):
-        # The common bucket/padding-factor decision needs the synchronized R/B
-        # table. Do not let a small local shard reject its peers' larger bucket.
-        capture_hidden_mode = get_required_capture_hidden_mode(
-            max(
-                local_batch.return_hidden_states_mode,
-                get_server_return_hidden_states_mode(model_runner.server_args),
-            ),
-            local_batch.spec_info,
-        )
-        generic_ok = prefill_graph_runner.can_replay_locally(
-            batch_size=local_batch.batch_size(),
-            num_tokens=None,
-            input_embeds=local_batch.input_embeds,
-            replace_embeds=local_batch.replace_embeds,
-            prefix_lens=local_batch.prefix_lens,
-            is_target_verify=local_batch.forward_mode.is_target_verify(),
-            capture_hidden_mode=capture_hidden_mode,
-            return_logprob=local_batch.return_logprob,
-            lora_ineligible=prefill_graph_runner.enable_lora,
-        )
-        ngram_manager = model_runner.ngram_embedding_manager
-        # prepare_for_forward binds batch.ne_token_table AFTER this vote.
-        # Check the initialized owner rather than that not-yet-bound view.
-        oe_inputs_ready = ngram_manager.enabled and ngram_manager.table is not None
-        ordinary_decode = not local_batch.forward_mode.is_decode() or (
-            local_batch.spec_info is None and local_batch.spec_algorithm.is_none()
-        )
-        can_run_prefill_cuda_graph = (
-            generic_ok
-            and ordinary_decode
-            and welm_prefill_adapter.can_vote_dp_prefill(
-                mode=local_batch.forward_mode,
-                token_count=num_tokens,
-                batch_size=local_batch.batch_size(),
-                seq_lens_cpu=local_batch.seq_lens_cpu,
-                extend_lens_cpu=local_batch.extend_lens,
-                prefix_lens_cpu=local_batch.prefix_lens,
-                oe_inputs_ready=oe_inputs_ready,
-            )
-        )
-    else:
-        can_run_prefill_cuda_graph = (
-            local_batch is None
-            or local_batch.forward_mode.is_idle()
-            # Breakable Cuda Graph Backend Check.
-            or (
-                local_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
-                and (
-                    prefill_graph_runner is None
-                    or prefill_graph_runner.can_replay_locally(
-                        batch_size=local_batch.batch_size(),
-                        num_tokens=local_batch.extend_num_tokens,
-                        input_embeds=local_batch.input_embeds,
-                        replace_embeds=None,
-                        prefix_lens=local_batch.prefix_lens,
-                        is_target_verify=local_batch.forward_mode.is_target_verify(),
-                        capture_hidden_mode=None,
-                        return_logprob=local_batch.return_logprob,
-                        lora_ineligible=prefill_graph_runner.enable_lora,
-                    )
+    can_run_prefill_cuda_graph = (
+        local_batch is None
+        or local_batch.forward_mode.is_idle()
+        # Breakable Cuda Graph Backend Check.
+        or (
+            local_batch.forward_mode in (ForwardMode.EXTEND, ForwardMode.MIXED)
+            and (
+                prefill_graph_runner is None
+                or prefill_graph_runner.can_replay_locally(
+                    batch_size=local_batch.batch_size(),
+                    num_tokens=local_batch.extend_num_tokens,
+                    input_embeds=local_batch.input_embeds,
+                    replace_embeds=None,
+                    prefix_lens=local_batch.prefix_lens,
+                    is_target_verify=local_batch.forward_mode.is_target_verify(),
+                    capture_hidden_mode=None,
+                    return_logprob=local_batch.return_logprob,
+                    lora_ineligible=prefill_graph_runner.enable_lora,
                 )
-                and breakable_prefill
             )
+            and breakable_prefill
         )
+    )
 
     is_extend_in_batch = local_batch.forward_mode.is_extend() if local_batch else False
     if local_batch is not None:
@@ -438,7 +384,6 @@ def prepare_mlp_sync_batch_raw(
             device=device,
             group=group,
             use_all_reduce=use_world_group,
-            classify_welm_round=welm_target_dp,
         )
 
         mlp_sync_info.tbo_split_seq_index, mlp_sync_info.global_forward_mode = (

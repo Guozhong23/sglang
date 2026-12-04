@@ -1397,23 +1397,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     and not ret.forward_mode.is_target_verify()
                 ),
             )
-            prefill_runner = getattr(model_runner, "prefill_cuda_graph_runner", None)
-            graph_adapter = getattr(prefill_runner, "welm_adapter", None)
-            if graph_adapter is not None and graph_adapter.dp_enabled:
-                # Decide from the same global table on every rank, before idle
-                # or decode is converted to EXTEND by MAX_LEN input padding.
-                graph_spec = graph_adapter.resolve_dp_replay_spec(
-                    raw_rows=ret.welm_dp_raw_rows_cpu,
-                    request_rows=ret.global_num_requests_cpu,
-                    group_can_replay=ret.can_run_dp_breakable_cuda_graph,
-                    group_has_extend=ret.is_extend_in_batch,
-                    all_active_ordinary_prefill=ret.welm_dp_all_active_ordinary_prefill,
-                )
-                # The generic padding path also reads this flag. A rejected
-                # common bucket must not force graph padding in an eager round.
-                ret.can_run_dp_breakable_cuda_graph = graph_spec is not None
-                if graph_spec is not None:
-                    padding_mode = DpPaddingMode.MAX_LEN
             current_slot_alignment = _welm_current_slot_alignment(
                 model_runner,
                 current_width=current_width,
@@ -1827,13 +1810,6 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
         # Overlap keeps scheduler input references alive, and subsequent batch
         # updates rebind tensors rather than overwriting these inputs.
         args = model_runner.server_args
-        prefill_runner = getattr(model_runner, "prefill_cuda_graph_runner", None)
-        graph_adapter = getattr(prefill_runner, "welm_adapter", None)
-        welm_dp_prefill_graph = (
-            graph_adapter is not None
-            and graph_adapter.dp_enabled
-            and self.can_run_dp_breakable_cuda_graph
-        )
         allow_unpadded_alias = (
             _is_npu
             and self.forward_mode == ForwardMode.EXTEND
@@ -2069,19 +2045,8 @@ class ForwardBatch(ForwardBatchDeepSeekMHAMixin):
                     self.extend_start_loc = torch.arange(
                         bs, dtype=torch.int32, device=self.seq_lens.device
                     )
-                    if welm_dp_prefill_graph:
-                        # The graph vote already checked the CPU lengths. Keep
-                        # decode partners on the existing E=1 EXTEND path without
-                        # two device-to-host copies during graph input staging.
-                        self.extend_prefix_lens_cpu = [
-                            int(length) - 1 for length in self.seq_lens_cpu[:bs]
-                        ]
-                        self.extend_seq_lens_cpu = [1] * bs
-                    else:
-                        self.extend_prefix_lens_cpu = (
-                            self.extend_prefix_lens.cpu().tolist()
-                        )
-                        self.extend_seq_lens_cpu = self.extend_seq_lens.cpu().tolist()
+                    self.extend_prefix_lens_cpu = self.extend_prefix_lens.cpu().tolist()
+                    self.extend_seq_lens_cpu = self.extend_seq_lens.cpu().tolist()
                     self.extend_logprob_start_lens_cpu = self.extend_prefix_lens_cpu
             else:
                 if self.spec_info is not None:
