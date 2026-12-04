@@ -1,10 +1,14 @@
 import unittest
 from array import array
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 from sglang.srt.managers.prefill_prefix_wait import PrefillPrefixWait
 from sglang.srt.managers.schedule_batch import Req, ScheduleBatch
 from sglang.srt.managers.schedule_policy import CacheAwarePolicy, SchedulePolicy
+from sglang.srt.managers.scheduler_components import batch_result_processor
+from sglang.srt.managers.scheduler_components.batch_result_processor import (
+    SchedulerBatchResultProcessor,
+)
 from sglang.srt.mem_cache.radix_cache import RadixCache
 from sglang.srt.sampling.sampling_params import SamplingParams
 from sglang.test.ci.ci_register import register_cpu_ci
@@ -99,6 +103,53 @@ class TestPrefillPrefixWait(CustomTestCase):
         tracker.checkpoint(leader, tracker.pass_id)
         for req in followers:
             self.assertFalse(tracker.should_defer(req, raw_limit=16))
+
+    def test_unified_mixed_batch_checkpoints_only_published_prefills(self):
+        live, finished, middle, decode = (
+            self.make_req(name, range(17))
+            for name in ("live", "finished", "middle", "decode")
+        )
+        rows = [live, finished, middle, decode]
+        for req in rows:
+            req.vocab_size = 64
+            req.sampling_params.normalize(None)
+        finished.sampling_params.max_new_tokens = 1
+        middle.inflight_middle_chunks = 1
+        decode.sampling_params.max_new_tokens = 2
+        decode.output_ids.append(1)
+        batch = ScheduleBatch(
+            reqs=rows, decoding_reqs=[decode], prefill_prefix_wait_pass=7
+        ).copy()
+        processor = Mock(is_generation=True)
+        result = Mock(
+            copy_done=None, routed_experts_output=None, indexer_topk_output=None
+        )
+        result.next_token_ids.tolist.return_value = [2] * len(rows)
+        events = Mock()
+        processor.on_prefill_cache_publish = events.checkpoint
+
+        with (
+            patch.object(
+                batch_result_processor, "maybe_cache_unfinished_req", events.cache
+            ),
+            patch.object(batch_result_processor, "release_kv_cache", events.release),
+            patch.object(batch_result_processor, "get_memory") as memory,
+        ):
+            memory.return_value.enable_hisparse = False
+            SchedulerBatchResultProcessor.process_batch_result_prefill(
+                processor, batch, result
+            )
+        self.assertEqual(
+            events.mock_calls,
+            [
+                call.cache(live, processor.tree_cache),
+                call.checkpoint(live, 7),
+                call.release(finished, processor.tree_cache),
+                call.checkpoint(finished, 7),
+                call.release(decode, processor.tree_cache),
+            ],
+        )
+        self.assertEqual(middle.inflight_middle_chunks, 0)
 
 
 class TestSchedulePolicyHRRN(CustomTestCase):

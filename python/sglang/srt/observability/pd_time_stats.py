@@ -910,4 +910,8 @@ def request_record(req, event, **fields):
         record["prefix_cache"] = details.copy() if details is not None else None
         if req.prefix_cache_pool_stats is not None:
             record["prefix_cache_pool"] = req.prefix_cache_pool_stats.copy()
+    elif role == "unified":
+        wait_stats = getattr(req, "unified_prefix_wait_stats", None)
+        if wait_stats is not None:
+            record["prefix_cache"] = wait_stats.copy()
     return record

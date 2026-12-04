@@ -3013,8 +3013,9 @@ class ServerArgs:
     ] = 0
     disagg_prefill_prefix_wait_min_pages: A[
         int,
-        "On a PD prefill server, defer a request when an admitted prefill can publish "
-        "at least this many additional reusable prefix pages. Zero disables waiting.",
+        "In unified serving or on a PD prefill server, defer a request when an "
+        "admitted prefill can publish at least this many additional reusable prefix "
+        "pages. Zero disables waiting.",
         NS("disagg"),
     ] = 0
 

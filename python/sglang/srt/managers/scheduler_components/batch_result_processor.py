@@ -98,6 +98,7 @@ class SchedulerBatchResultProcessor:
         Callable[[ScheduleBatch, GenerationBatchResult], None]
     ] = None
     maybe_defer_finished_release: Optional[Callable[[Req, bool], bool]] = None
+    on_prefill_cache_publish: Optional[Callable[[Req, int], None]] = None
 
     def process_batch_result_prebuilt(
         self,
@@ -263,6 +264,13 @@ class SchedulerBatchResultProcessor:
 
             # Check finish conditions
             logprob_pt = 0
+            # mix_with_running appends decode rows after the admitted prefill rows.
+            publish_rows = 0
+            if (
+                self.on_prefill_cache_publish is not None
+                and batch.prefill_prefix_wait_pass is not None
+            ):
+                publish_rows = len(batch.reqs) - len(batch.decoding_reqs or ())
 
             for i, (req, next_token_id) in enumerate(zip(batch.reqs, next_token_ids)):
                 if (
@@ -309,6 +317,11 @@ class SchedulerBatchResultProcessor:
                         maybe_cache_unfinished_req(req, self.tree_cache)
                         if get_memory().enable_hisparse:
                             self.hisparse_coordinator.admit_request_into_staging(req)
+
+                    if i < publish_rows:
+                        self.on_prefill_cache_publish(
+                            req, batch.prefill_prefix_wait_pass
+                        )
 
                     self._maybe_collect_customized_info(i, req, logits_output)
 

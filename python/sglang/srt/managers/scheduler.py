@@ -1256,7 +1256,10 @@ class Scheduler(
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
         min_pages = get_disagg().disagg_prefill_prefix_wait_min_pages
-        if min_pages and self.disaggregation_mode == DisaggregationMode.PREFILL:
+        is_unified = self.disaggregation_mode == DisaggregationMode.NULL
+        if min_pages and (
+            is_unified or self.disaggregation_mode == DisaggregationMode.PREFILL
+        ):
             from sglang.srt.mem_cache.unified_radix_cache import UnifiedRadixCache
 
             if (
@@ -1271,17 +1274,35 @@ class Scheduler(
                 and not self.enable_priority_preemption
                 and self.dllm_config is None
                 and not envs.SGLANG_RADIX_FORCE_MISS.get()
+                and (
+                    not is_unified
+                    or (
+                        self.is_generation
+                        and not self.enable_pdmux
+                        and not self.enable_overlap_mlx
+                    )
+                )
             ):
                 self.prefill_prefix_wait = PrefillPrefixWait(
                     min_pages,
                     self.tree_cache.page_size,
                     self.tree_cache.tree_core.is_eagle,
+                    collect_wait_stats=(
+                        is_unified
+                        and self.server_args.enable_request_time_stats_logging
+                        and self.ps.attn_tp_rank == 0
+                        and self.ps.attn_cp_rank == 0
+                        and logging.getLogger(
+                            "sglang.srt.managers.schedule_batch"
+                        ).isEnabledFor(logging.INFO)
+                    ),
                 )
             elif self.ps.tp_rank == 0:
                 logger.warning(
                     "Disabling prefill prefix wait: it requires device-only Unified "
                     "Full or Full/SWA radix caching with PP=1, ordinary prefill, "
-                    "and priority preemption and forced cache misses disabled."
+                    "and priority preemption and forced cache misses disabled. "
+                    "Unified serving requires the normal or overlap generation loop."
                 )
         self.pd_light_timing = light_timing_enabled(self.server_args) and (
             self.disaggregation_mode
@@ -2241,6 +2262,12 @@ class Scheduler(
             ),
             output_streamer=self.output_streamer,
             abort_request=self.abort_request,
+            on_prefill_cache_publish=(
+                self.prefill_prefix_wait.checkpoint
+                if self.prefill_prefix_wait is not None
+                and self.disaggregation_mode == DisaggregationMode.NULL
+                else None
+            ),
             on_decode_result_ready=(
                 self._on_pd_decode_result_ready
                 if self.pd_deferred_release_guard is not None
@@ -2770,6 +2797,8 @@ class Scheduler(
                 )
 
     def _add_request_to_queue(self, req: Req, is_retracted: bool = False):
+        if self.prefill_prefix_wait is not None and req.retracted_stain:
+            self.prefill_prefix_wait.forget(req)
         if not self._set_or_validate_priority(req):
             return
         if self.disaggregation_mode == DisaggregationMode.NULL:
@@ -2780,8 +2809,6 @@ class Scheduler(
             req.time_stats.set_wait_queue_entry_time()
             req.arrival_processed_tokens = self.processed_tokens_counter
         elif self.disaggregation_mode == DisaggregationMode.PREFILL:
-            if self.prefill_prefix_wait is not None and req.retracted_stain:
-                self.prefill_prefix_wait.forget(req)
             self._prefetch_kvcache(req)
             self.disagg_prefill_bootstrap_queue.add(
                 req, self.model_config.num_key_value_heads
@@ -2853,6 +2880,8 @@ class Scheduler(
                 elif self.enable_hierarchical_cache:
                     self.tree_cache.terminate_prefetch(candidate_req.rid)
                 self.waiting_queue.pop(idx)
+                if self.prefill_prefix_wait is not None:
+                    self.prefill_prefix_wait.forget(candidate_req)
                 req_to_abort = candidate_req
                 message = "The request is aborted by a higher priority request."
 
@@ -2879,6 +2908,8 @@ class Scheduler(
         for req in self.waiting_queue:
             entry_time = req.time_stats.wait_queue_entry_time
             if 0 < entry_time < deadline:
+                if self.prefill_prefix_wait is not None:
+                    self.prefill_prefix_wait.forget(req)
                 if self.enable_hicache_storage:
                     # Release prefetch events associated with the request
                     self.tree_cache.release_aborted_request(req.rid)
@@ -3073,6 +3104,10 @@ class Scheduler(
     def get_next_batch_to_run(
         self, running_batch: ScheduleBatch, last_batch: Optional[ScheduleBatch]
     ) -> NextBatchPlan:
+        prefix_wait = self.prefill_prefix_wait
+        if prefix_wait is not None:
+            # Advance even on decode-only and idle rounds so waits always expire.
+            prefix_wait.begin_pass()
         self.process_pending_chunked_abort()
 
         if self.enable_fpm:
@@ -3108,6 +3143,15 @@ class Scheduler(
             # stashing would be a no-op.
             if self.chunked_req.extend_range.end > len(self.chunked_req.prefix_indices):
                 self.stash_chunked_request(self.chunked_req)
+                if (
+                    prefix_wait is not None
+                    and last_batch is not None
+                    and last_batch.prefill_prefix_wait_pass is not None
+                    and self.chunked_req in last_batch.reqs
+                ):
+                    prefix_wait.checkpoint(
+                        self.chunked_req, last_batch.prefill_prefix_wait_pass
+                    )
 
         # HiSparse has its own prefill-to-decode transition; skip last_batch merge.
         if self.enable_hisparse:

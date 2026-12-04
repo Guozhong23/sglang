@@ -23,6 +23,7 @@ class _Segment:
 class _Wait:
     segment: _Segment
     hit_before: int
+    stats: Optional[dict] = None
     release_observed: bool = False
 
 
@@ -32,10 +33,18 @@ class PrefillPrefixWait:
     _MAX_PRODUCERS = 8
     _MAX_COMPARISONS = 32
 
-    def __init__(self, min_pages: int, page_size: int, is_bigram: bool):
+    def __init__(
+        self,
+        min_pages: int,
+        page_size: int,
+        is_bigram: bool,
+        *,
+        collect_wait_stats: bool = False,
+    ):
         self._min_gain = min_pages * page_size
         self._page_size = page_size
         self._is_bigram = is_bigram
+        self._collect_wait_stats = collect_wait_stats
         self.pass_id = 0
         self.pass_stats = None
         self._comparisons = 0
@@ -159,6 +168,7 @@ class PrefillPrefixWait:
             )
             if shared > best_end:
                 best, best_end = segment, shared
+                best_producer = producer
             if self._comparisons == self._MAX_COMPARISONS:
                 break
 
@@ -169,11 +179,15 @@ class PrefillPrefixWait:
             )
         if best is None:
             return False
-        self._followers[req] = _Wait(best, hit)
+        stats = req.prefix_cache_stats
+        if stats is None and self._collect_wait_stats:
+            # Unified servers collect only actual waits, without radix pool counters.
+            stats = req.unified_prefix_wait_stats = {}
+        self._followers[req] = _Wait(best, hit, stats)
         if self.pass_stats is not None:
             self.pass_stats["waits_started"] += 1
-        if req.prefix_cache_stats is not None:
-            req.prefix_cache_stats["prefix_wait"] = dict(
+        if stats is not None:
+            stats["prefix_wait"] = dict(
                 producer_room=best.room,
                 segment_pass=best.pass_id,
                 start_pass=self.pass_id,
@@ -183,6 +197,8 @@ class PrefillPrefixWait:
                 predicted_hit_tokens=best_end,
                 admitted_hit_tokens=None,
             )
+            if self._collect_wait_stats:
+                stats["prefix_wait"]["producer_rid"] = best_producer.rid
         return True
 
     def _record_release(
@@ -201,15 +217,12 @@ class PrefillPrefixWait:
             ):
                 self.pass_stats["admitted_without_gain"] += 1
         waiting.release_observed = True
-        if req.prefix_cache_stats is None:
-            return
-        details = req.prefix_cache_stats.get("prefix_wait")
-        if details is None:
+        if waiting.stats is None:
             return
         # The diagnostic writer takes shallow snapshots. Replace this nested
         # dictionary so an enqueued snapshot never observes later mutations.
-        req.prefix_cache_stats["prefix_wait"] = dict(
-            details,
+        waiting.stats["prefix_wait"] = dict(
+            waiting.stats["prefix_wait"],
             release_pass=(
                 segment.release_pass
                 if segment.release_pass is not None
