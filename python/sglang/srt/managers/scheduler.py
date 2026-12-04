@@ -1255,7 +1255,7 @@ class Scheduler(
         self.disagg_decode_transfer_queue = None
 
         self.disaggregation_mode = DisaggregationMode(get_disagg().disaggregation_mode)
-        min_pages = get_disagg().disagg_prefill_prefix_wait_min_pages
+        min_pages = get_schedule().prefill_prefix_wait_min_pages
         is_unified = self.disaggregation_mode == DisaggregationMode.NULL
         if min_pages and (
             is_unified or self.disaggregation_mode == DisaggregationMode.PREFILL

@@ -798,6 +798,18 @@ class ServerArgs:
         "The maximum number of requests in a prefill batch. If not specified, there is no limit.",
         NS("schedule"),
     ] = None
+    prefill_prefix_wait_min_pages: A[
+        int,
+        Arg(
+            help=(
+                "In unified serving or on a PD prefill server, defer a request when an "
+                "admitted prefill can publish at least this many additional reusable "
+                "prefix pages. Zero disables waiting."
+            ),
+            aliases=["--disagg-prefill-prefix-wait-min-pages"],
+        ),
+        NS("schedule"),
+    ] = dataclasses.field(default=0, kw_only=True)
     schedule_policy: A[
         str,
         Arg(
@@ -3011,13 +3023,10 @@ class ServerArgs:
         "Number of optimistic prefill forward passes that skip the bootstrap wait.",
         NS("disagg"),
     ] = 0
+    # Constructor compatibility for the old Python keyword and positional slot.
     disagg_prefill_prefix_wait_min_pages: A[
-        int,
-        "In unified serving or on a PD prefill server, defer a request when an "
-        "admitted prefill can publish at least this many additional reusable prefix "
-        "pages. Zero disables waiting.",
-        NS("disagg"),
-    ] = 0
+        Optional[int], Arg(no_cli=True), NS("disagg")
+    ] = dataclasses.field(default=None, repr=False, compare=False)
 
     # -------------------------------------------------------------------------
     # Encode prefill disaggregation
@@ -3457,6 +3466,7 @@ class ServerArgs:
         # _handle_model_specific_adjustments never runs.
         self._resolved_overrides = []
 
+        self._handle_prefill_prefix_wait_min_pages()
         self._handle_return_hidden_states_mode()
         if self.model_path.lower() in ["none", "dummy"]:
             return
@@ -3804,6 +3814,16 @@ class ServerArgs:
             and self.tokenizer_path != self.model_path
         ):
             ObjectStorageModel.download_and_get_path(self.tokenizer_path)
+
+    def _handle_prefill_prefix_wait_min_pages(self):
+        legacy_value = self.disagg_prefill_prefix_wait_min_pages
+        if legacy_value is not None:
+            if self.prefill_prefix_wait_min_pages not in (0, legacy_value):
+                raise ValueError("Conflicting values for prefill_prefix_wait_min_pages")
+            self.prefill_prefix_wait_min_pages = legacy_value
+            self.disagg_prefill_prefix_wait_min_pages = None
+        if self.prefill_prefix_wait_min_pages < 0:
+            raise ValueError("--prefill-prefix-wait-min-pages must be nonnegative")
 
     def _handle_pd_disaggregation(self):
         from sglang.srt.arg_groups.pd_disaggregation_hook import (

@@ -15,9 +15,6 @@ logger = logging.getLogger(__name__)
 
 def handle_pd_disaggregation(server_args: ServerArgs) -> None:
     """Validate and normalize PD-disaggregation server args."""
-    if server_args.disagg_prefill_prefix_wait_min_pages < 0:
-        raise ValueError("--disagg-prefill-prefix-wait-min-pages must be nonnegative")
-
     # "mooncake_tcp" is mooncake with the TCP transport forced: set MC_FORCE_TCP
     # so mooncake installs TcpTransport instead of RDMA, rewrite the backend to
     # mooncake, and skip RDMA HCA selection. Must run before backend-name checks.
