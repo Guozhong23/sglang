@@ -15,6 +15,7 @@ from sglang.srt.hardware_backend.npu.attention.ascend_torch_native_backend impor
 )
 from sglang.srt.hardware_backend.npu.attention.cann_dense_flash_attn import (
     CannDenseFlashAttention,
+    DenseFlashDecodeGraphContext,
 )
 from sglang.srt.hardware_backend.npu.attention.dcp_metadata import (
     build_mla_dcp_mtp_mask,
@@ -136,6 +137,8 @@ class ForwardMetadata:
     uniform_query_len: Optional[int] = None
     # Flash attention scheduling plan.
     fa_metadata: Optional[torch.Tensor] = None
+    # Ordinary GPT-OSS decode only; independent of quantized FA/eager metadata.
+    cann_dense_decode: Optional[DenseFlashDecodeGraphContext] = None
     # Q-scale layout shared by the scheduling plan and query quantization.
     fa_layout_q_descale: str = "TND"
 
@@ -580,6 +583,29 @@ class AscendAttnBackend(AttentionBackend):
                 and self.kv_cache_dtype == torch.bfloat16
             ),
         )
+        # Only this model's sink-attention layers have a device-only fallback
+        # for both Full and SWA. Other models retain their original graph path.
+        config = model_runner.model_config
+        self.use_cann_dense_decode_graph = (
+            self.cann_dense_sinks.ops is not None
+            and getattr(config.hf_config, "model_type", None) == "gpt_oss"
+            and self.model_dtype == torch.bfloat16
+            and self.page_size == 64
+            and getattr(config.hf_config, "head_dim", None) == 64
+            and (
+                config.get_num_attention_heads(get_parallel().attn_tp_size),
+                config.get_num_kv_heads(get_parallel().attn_tp_size),
+            )
+            in ((16, 2), (64, 8))
+            and not self.enable_sparsity_driven_kv_offload
+        )
+        if self.cann_dense_sinks.mode != "off":
+            logger.info(
+                "CANN dense sinks: mode=%s, ordinary decode graph eligible=%s "
+                "(Full=3, SWA=4; device execution requires validation)",
+                self.cann_dense_sinks.mode,
+                self.use_cann_dense_decode_graph,
+            )
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
@@ -656,6 +682,21 @@ class AscendAttnBackend(AttentionBackend):
         in_capture: bool = False,
     ):
         bs = forward_batch.batch_size
+        dense_decode = self._can_capture_cann_dense_decode(forward_batch)
+        if in_capture:
+            dense_decode = (
+                dense_decode
+                and forward_batch.out_cache_loc is not None
+                and forward_batch.out_cache_loc.shape == (bs,)
+            )
+        if in_capture and dense_decode:
+            self._init_cann_dense_decode_graph_metadata(forward_batch)
+        if dense_decode and self.uses_cann_dense_decode_graph(bs):
+            # Replay only selects storage. The captured prologue reads the
+            # registry's current lengths, request indices and KV write slots.
+            self.forward_metadata = self.graph_metadata[bs]
+            self.graph_mode = True
+            return
         if in_capture:
             self._init_cuda_graph_metadata(
                 bs,
@@ -682,6 +723,74 @@ class AscendAttnBackend(AttentionBackend):
             origin_out_cache_loc=getattr(forward_batch, "origin_out_cache_loc", None),
             max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
         )
+
+    def _can_capture_cann_dense_decode(self, forward_batch: ForwardBatch) -> bool:
+        # Shared static mode checks; replay views retain unpadded write slots.
+        original_mode = getattr(forward_batch, "_original_forward_mode", None)
+        spec = getattr(forward_batch, "spec_algorithm", None)
+        return (
+            self.use_cann_dense_decode_graph
+            and forward_batch.batch_size > 0
+            and forward_batch.forward_mode.is_decode_or_idle()
+            and forward_batch.spec_info is None
+            and (spec is None or spec.is_none())
+            and (original_mode is None or original_mode == forward_batch.forward_mode)
+            and not getattr(forward_batch, "is_extend_in_batch", False)
+            and not getattr(forward_batch, "full_prefill_cuda_graph_capture", False)
+        )
+
+    def uses_cann_dense_decode_graph(self, bs: int) -> bool:
+        """Whether this captured bucket needs no FIA Host-input rebinding."""
+        metadata = getattr(self, "graph_metadata", {}).get(bs)
+        return getattr(metadata, "cann_dense_decode", None) is not None
+
+    def _init_cann_dense_decode_graph_metadata(self, forward_batch: ForwardBatch):
+        bs = forward_batch.batch_size
+        metadata = self._create_forward_metadata()
+        metadata.cann_dense_decode = self.cann_dense_sinks.create_decode_graph_context(
+            bs
+        )
+        metadata.seq_lens = metadata.cann_dense_decode.seqused_kv
+        metadata.block_tables = self.graph_metadata["block_tables"][:bs]
+        if self.is_hybrid_swa:
+            metadata.block_tables_swa = self.graph_metadata["block_tables_swa"][:bs]
+        if self.use_sliding_window_kv_pool:
+            metadata.swa_out_cache_loc = self.cuda_graph_swa_out_cache_loc[:bs]
+        self.graph_metadata[bs] = metadata
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch):
+        metadata = self.forward_metadata
+        context = getattr(metadata, "cann_dense_decode", None)
+        if context is None:
+            return
+        self.cann_dense_sinks.prepare_decode_graph(context, forward_batch.seq_lens)
+        valid_rows = context.seqused_q > 0
+        page_starts = self.graph_metadata["cann_dense_page_starts"]
+        valid_pages = valid_rows[:, None] & (page_starts < context.seqused_kv[:, None])
+        # Mask before indexing: padded requests and the capacity tail must not
+        # read arbitrary pool rows/columns, including all-padding idle replay.
+        valid_pages = valid_pages & (page_starts < self.max_kv_len)
+        req_indices = torch.where(
+            valid_pages, forward_batch.req_pool_indices[:, None], 0
+        )
+        token_indices = torch.where(valid_pages, page_starts, 0)
+        full_locs = torch.where(
+            valid_pages, self.req_to_token[req_indices, token_indices], 0
+        )
+        metadata.block_tables.copy_(full_locs // self.page_size)
+        if self.is_hybrid_swa:
+            swa_locs = self.full_to_swa_index_mapping[full_locs]
+            metadata.block_tables_swa.copy_(
+                torch.where(valid_pages, swa_locs, 0) // self.page_size
+            )
+        if metadata.swa_out_cache_loc is not None:
+            full_write_locs = torch.where(valid_rows, forward_batch.out_cache_loc, 0)
+            swa_write_locs = self.token_to_kv_pool.translate_loc_from_full_to_swa(
+                full_write_locs
+            )
+            metadata.swa_out_cache_loc.copy_(
+                torch.where(valid_rows, swa_write_locs, 0)
+            )
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
@@ -1089,6 +1198,11 @@ class AscendAttnBackend(AttentionBackend):
                 device=self.device,
             ),
         }
+        if self.use_cann_dense_decode_graph:
+            self.graph_metadata["cann_dense_page_starts"] = (
+                torch.arange(graph_num_pages, dtype=torch.int64, device=self.device)
+                * self.page_size
+            )
         if self.dense_mla_dcp_target and self.speculative_num_draft_tokens is not None:
             self.graph_metadata["dcp_mtp_attn_mask"] = torch.ones(
                 (
@@ -4161,6 +4275,21 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
                 v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+                context = self.forward_metadata.cann_dense_decode
+                if context is not None:
+                    output = self.cann_dense_sinks.forward_decode_graph(
+                        q,
+                        k_cache,
+                        v_cache,
+                        sinks=sinks,
+                        block_tables=block_tables,
+                        layer=layer,
+                        forward_batch=forward_batch,
+                        context=context,
+                        page_size=self.page_size,
+                    )
+                    if output is not None:
+                        return output
                 attn_out = attention_sinks(
                     q,
                     k_cache,

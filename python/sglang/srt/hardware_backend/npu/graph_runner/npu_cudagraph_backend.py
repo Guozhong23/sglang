@@ -515,6 +515,16 @@ class NPUCudaGraphBackend(BaseGraphBackend):
             # QFA needs no FIA host rebinding even when GDN needs CPU lengths.
             if getattr(full_attn_backend, "use_quant_flash_attn", False):
                 needs_cpu_seq_lens = False
+            # CANN dense sink attention captures its device length updates and
+            # metadata producers. It has no FIA Host-length arguments to rebind.
+            # Keep the eager CPU mirror and every other graph path unchanged.
+            dense_decode_graph = getattr(
+                attn_backend, "uses_cann_dense_decode_graph", None
+            )
+            # runner.bs is the padded capture bucket; the passed FB can still
+            # have the live size (including zero on an idle DP rank).
+            if dense_decode_graph is not None and dense_decode_graph(runner.bs):
+                needs_cpu_seq_lens = False
             # The old multi-layer runner always updated Host lengths. Preserve
             # that contract independently of the generic DSA/V4 opt-out.
             if is_multi_layer_draft_extend or (

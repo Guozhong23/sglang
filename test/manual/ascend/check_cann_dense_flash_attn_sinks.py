@@ -1,14 +1,21 @@
 #!/usr/bin/env python3
 """User-run GPT-OSS service A/B capture; never starts or modifies a server.
 
-Run from the SGLang repository root. Capture baseline, then capture full/all
-with --reference baseline.json against separately configured eager servers.
+Run from the SGLang repository root. Capture baseline (dense mode off), then
+capture full/all with --reference baseline.json against separately configured
+servers using the SAME --execution eager|decode-graph (default: eager).
+Both executions require eager prefill; decode-graph requires the full decode
+graph backend. The script never changes server configuration.
 --label describes the operator's routing setup; it does not prove kernel hits.
 --checkpoint-id must identify immutable weights, not a moving model alias.
 Teacher forcing measures eager extend; greedy output scores measure actual
 decode only while the two generated histories agree (token 0 is prefill).
+Server configuration and response metadata are saved as evidence, but cannot
+prove graph replay or FlashAttn dispatch. A profiler trace covering the tested
+decode requests must establish both; numerical agreement alone can also occur
+with the old sinks fallback. Compare's exit code reports numerical checks only.
 An SWA boundary discrepancy needs an independent model reference, not a looser
-tolerance. No hardware or numerical validation is implied by this script.
+tolerance. No validation is implied until the operator runs these checks.
 """
 
 import argparse
@@ -32,6 +39,35 @@ def read(path):
 
 def digest(value):
     return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+def normalized_config(config):
+    # Existing schema-1 captures required both graph phases to be disabled.
+    return dict(config, execution=config.get("execution", "eager"))
+
+
+def check_execution(server, execution):
+    require(execution in ("eager", "decode-graph"), "Unknown execution mode")
+    graphs = server.get("cuda_graph_config") or {}
+    require(graphs.get("prefill", {}).get("backend") == "disabled",
+            "Prefill graph backend must be explicitly disabled in /server_info")
+    expected_decode = "disabled" if execution == "eager" else "full"
+    require(graphs.get("decode", {}).get("backend") == expected_decode,
+            f"--execution {execution} requires decode graph backend {expected_decode!r} "
+            "in /server_info; configuration does not prove request replay")
+    require(server.get("enable_torch_compile") is False, "torch.compile must be disabled")
+    require(not server.get("speculative_algorithm"), "Speculative decoding must be disabled")
+
+
+def route_evidence(execution):
+    return {
+        "route_verified": False,
+        "decode_graph_replay_verified": False if execution == "decode-graph" else None,
+        "reason": "Labels and server configuration do not identify the executed attention "
+                  "kernel. Response metadata is retained without inferring dispatch. "
+                  "Correlate a profiler trace with these requests to establish FlashAttn "
+                  "dispatch and, for decode-graph, dispatch inside actual decode replays.",
+    }
 
 
 def http(args, endpoint, payload=None):
@@ -90,6 +126,12 @@ def generate(args, ids, salt, count, start=-1, require_hit=False):
         require(result["output_ids"] == output_ids, "Output IDs disagree with logprob IDs")
     scores = {"ids": output_ids, "logprobs": meta["output_token_logprobs"],
               "topk": meta["output_top_logprobs"], "cached_tokens": cached}
+    # Keep request IDs, timings and any server-provided graph information for
+    # trace correlation. These fields are observations, not dispatch assertions.
+    score_keys = {"output_token_logprobs", "output_top_logprobs",
+                  "input_token_logprobs", "input_top_logprobs"}
+    scores["response_metadata"] = {key: value for key, value in meta.items()
+                                   if key not in score_keys}
     if start >= 0:
         rows, top = meta.get("input_token_logprobs"), meta.get("input_top_logprobs")
         require(isinstance(rows, list) and len(rows) == len(ids) - start, "Input scores truncated")
@@ -123,23 +165,21 @@ def capture(args):
                 "dtype": args.dtype, "kv_cache_dtype": args.kv_cache_dtype}
     for key, value in expected.items():
         require(server.get(key) == value, f"Server {key}={server.get(key)!r}, expected {value!r}")
-    graphs = server.get("cuda_graph_config") or {}
-    require(all(graphs.get(phase, {}).get("backend") == "disabled"
-                for phase in ("prefill", "decode")), "Both graph phases must be disabled")
-    require(server.get("enable_torch_compile") is False, "torch.compile must be disabled")
-    require(not server.get("speculative_algorithm"), "Speculative decoding must be disabled")
+    check_execution(server, args.execution)
     keys = ("model_path", "tokenizer_path", "revision", "tokenizer_revision", "load_format",
             "quantization", "attention_backend", "prefill_attention_backend",
             "decode_attention_backend", "context_length", "chunked_prefill_size",
             "random_seed", "enable_deterministic_inference", "pp_size", "dp_size",
             "enable_dp_attention", "cuda_graph_config", "enable_torch_compile", "version")
-    config = dict(expected, checkpoint_id=args.checkpoint_id, tokenizer_sha256=fingerprint,
+    config = dict(expected, execution=args.execution,
+                  checkpoint_id=args.checkpoint_id, tokenizer_sha256=fingerprint,
                   input_lens=args.input_lens, output_len=args.output_len, top_k=args.top_k,
                   server={key: server.get(key) for key in keys})
     reference = read(args.reference) if args.reference else None
     if reference:
         require(reference["schema"] == 1 and reference["label"] == "baseline", "Invalid fixture")
-        require(reference["config"] == config, "Reference/candidate configuration differs")
+        require(normalized_config(reference["config"]) == config,
+                "Reference/candidate configuration differs; use the same --execution")
         require(len(reference["cases"]) == len(args.input_lens), "Incomplete fixture")
     seed = tokenizer.encode("Track the numbers carefully: 1, 2, 3. Explain the next step. ",
                             add_special_tokens=False)
@@ -162,20 +202,32 @@ def capture(args):
         cases.append({"input_ids": ids, "continuation": continuation,
                       "cold": cold, "prefix_hit": warm, "teacher_forced": forced})
         print(f"captured input={length}, prefix_cached={warm['cached_tokens']}", flush=True)
+    server_after = http(args, "/server_info")
+    check_execution(server_after, args.execution)
+    require(all(server_after.get(key) == server.get(key) for key in (*expected, *keys)),
+            "Server configuration changed during capture")
     result = {"schema": 1, "label": args.label, "config": config, "cases": cases,
-              "notes": "Route label is operator supplied. Teacher forcing is extend, not decode."}
+              "server_info_before": server, "server_info_after": server_after,
+              "route_evidence": route_evidence(args.execution),
+              "notes": "Route label is operator supplied. Teacher forcing is eager extend. "
+                       "A graph-enabled server can still execute the old sinks fallback; "
+                       "this capture does not establish FlashAttn or graph replay."}
     with Path(args.output).open("x") as output:
         json.dump(result, output, indent=2, allow_nan=False)
+    print("capture saved; FlashAttn route UNVERIFIED, profiler evidence required", flush=True)
 
 
 def compare(args):
     baseline, candidate = read(args.baseline), read(args.candidate)
     require(baseline["schema"] == candidate["schema"] == 1, "Unknown schema")
     require(baseline["label"] == "baseline" and candidate["label"] in ("full", "all"), "Invalid labels")
-    require(baseline["config"] == candidate["config"], "Configuration identity mismatch")
+    config = normalized_config(baseline["config"])
+    require(config == normalized_config(candidate["config"]),
+            "Configuration identity mismatch (including execution); compare off/all "
+            "with the same eager or decode-graph configuration")
+    check_execution(config["server"], config["execution"])
     require(all(math.isfinite(x) and x >= 0 for x in (args.atol, args.rtol)), "Invalid tolerance")
     require(0 <= args.min_topk_overlap <= 1 and args.min_common_decode_steps >= 1, "Invalid coverage threshold")
-    config = baseline["config"]
     require(len(baseline["cases"]) == len(candidate["cases"]) == len(config["input_lens"]), "Missing cases")
     failures, reports = [], []
 
@@ -232,7 +284,12 @@ def compare(args):
             "scores": check_rows(a["input_logprobs"], b["input_logprobs"], f"L={length}/fixed"),
             "topk": check_rows(a["input_topk"], b["input_topk"], f"L={length}/fixed-topk", True)}
         reports.append(report)
-    print(json.dumps({"passed": not failures, "atol": args.atol, "rtol": args.rtol,
+    print(json.dumps({"numerical_passed": not failures,
+                      "acceptance_status": "numerical_failed" if failures else "route_unverified",
+                      "execution": config["execution"],
+                      **route_evidence(config["execution"]),
+                      "exit_code_scope": "Numerical checks only; route acceptance requires profiler evidence.",
+                      "atol": args.atol, "rtol": args.rtol,
                       "cases": reports, "failures": sorted(set(failures))}, indent=2))
     raise SystemExit(1 if failures else 0)
 
@@ -243,7 +300,12 @@ def main():
     cap = sub.add_parser("capture")
     for name in ("base-url", "tokenizer-path", "checkpoint-id", "output"):
         cap.add_argument("--" + name, required=True)
-    cap.add_argument("--label", choices=("baseline", "full", "all"), required=True)
+    cap.add_argument("--label", choices=("baseline", "full", "all"), required=True,
+                     help="Operator-supplied routing label; baseline means dense mode off, not a kernel check")
+    cap.add_argument("--execution", choices=("eager", "decode-graph"), default="eager",
+                     help="Expected server execution: eager disables both graph phases; decode-graph "
+                          "requires full decode graph and disabled prefill graph. Use the same value "
+                          "for baseline and candidate; this checks configuration, not actual replay.")
     cap.add_argument("--reference")
     cap.add_argument("--input-lens", type=int, nargs="+", default=[127, 128, 129, 2049, 16384])
     for name, default in (("output-len", 16), ("top-k", 5), ("tp-size", 4), ("page-size", 64)):

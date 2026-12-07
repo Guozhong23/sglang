@@ -1,7 +1,8 @@
-"""CPU contract tests for the optional eager CANN dense sink-attention route.
+"""CPU contract tests for the optional CANN dense sink-attention routes.
 
 Native operators are replaced with recording stubs. Numerical correctness is
-covered by sgl-kernel-npu; these tests exercise routing and the metadata ABI.
+not established here: these tests exercise routing and the metadata ABI, not
+native NPU capture/replay, padding semantics, or attention accuracy.
 """
 
 import __future__
@@ -532,6 +533,316 @@ def test_decode_without_cpu_lengths_falls_back_without_sync(case):
         assert_fallback(case)
 
 
+def make_decode_graph_case(case, batch_size=4):
+    case.batch.batch_size = batch_size
+    case.batch.forward_mode = ForwardMode.DECODE
+    case.batch.seq_lens_cpu = None
+    case.batch.extend_seq_lens_cpu = None
+    case.batch.extend_prefix_lens_cpu = None
+    case.batch.global_num_token_non_padded_cpu = batch_size
+    case.q = torch.zeros(batch_size, 16, 64, dtype=torch.bfloat16)
+    case.table = (torch.arange(batch_size * 3) % 8).int().view(batch_size, 3)
+    case.graph_context = case.runner.create_decode_graph_context(batch_size)
+    return case
+
+
+def graph_forward(case, **overrides):
+    args = dict(
+        q=case.q,
+        k_cache=case.k,
+        v_cache=case.v,
+        sinks=case.sinks,
+        block_tables=case.table,
+        layer=case.layer,
+        forward_batch=case.batch,
+        context=case.graph_context,
+        page_size=64,
+    )
+    args.update(overrides)
+    return case.runner.forward_decode_graph(**args)
+
+
+@pytest.mark.parametrize("batch_size", [1, 4])
+@pytest.mark.parametrize("window", [-1, 127])
+def test_graph_uses_device_lengths_and_capture_safe_metadata_abi(
+    case, monkeypatch, batch_size, window
+):
+    make_decode_graph_case(case, batch_size)
+    case.layer.sliding_window_size = window
+    lengths = torch.tensor([65] if batch_size == 1 else [63, 65, 128, 0])
+    real_size = int((lengths > 0).sum())
+    case.batch._original_batch_size = real_size
+    case.batch._original_num_tokens = real_size
+    case.batch.global_num_token_non_padded_cpu = real_size
+    monkeypatch.setattr(mod, "is_device_stream_capturing", lambda device: True)
+    # The graph entry must not fall through the eager path or inspect device
+    # values on the host. Assertions about values run after restoring methods.
+    with (
+        patch.object(torch.Tensor, "cpu", side_effect=AssertionError("D2H")),
+        patch.object(torch.Tensor, "item", side_effect=AssertionError("scalar D2H")),
+        patch.object(torch.Tensor, "tolist", side_effect=AssertionError("list D2H")),
+        patch.object(case.runner, "forward", side_effect=AssertionError("eager")),
+    ):
+        case.runner.prepare_decode_graph(case.graph_context, lengths)
+        output = graph_forward(case)
+    assert output.shape == (batch_size, 1024)
+    assert output.dtype == torch.bfloat16
+    meta = case.metadata_op.call_args
+    attn = case.attention_op.call_args
+    assert meta.args == (16, 2, 64)
+    assert meta.kwargs["batch_size"] == batch_size
+    assert meta.kwargs["head_dim_v"] == 64
+    assert meta.kwargs["is_grad_enabled"] is False
+    assert meta.kwargs["cu_seqlens_kv"] is None
+    assert attn.kwargs["cu_seqlens_kv"] is None
+    for name, expected in (
+        ("max_seqlen_q", 1),
+        ("max_seqlen_kv", -1),
+        ("mask_mode", 3 if window == -1 else 4),
+        ("win_left", window),
+        ("win_right", -1 if window == -1 else 0),
+        ("layout_q", "TND"),
+        ("layout_kv", "PA_BBND"),
+        ("layout_out", "TND"),
+    ):
+        assert meta.kwargs[name] == expected
+        assert attn.kwargs[name] == expected
+    for name, expected in (
+        ("cu_seqlens_q", list(range(batch_size + 1))),
+        ("seqused_q", [1] if batch_size == 1 else [1, 1, 1, 0]),
+        ("seqused_kv", lengths.tolist()),
+    ):
+        tensor = getattr(case.graph_context, name)
+        assert tensor.dtype == torch.int32
+        assert tensor.tolist() == expected
+        assert meta.kwargs[name] is tensor
+        assert attn.kwargs[name] is tensor
+    assert attn.kwargs["metadata"] is case.schedules[0]
+    assert attn.kwargs["block_table"] is case.table
+    assert attn.args[1].data_ptr() == case.k.data_ptr()
+    assert attn.args[2].data_ptr() == case.v.data_ptr()
+
+
+@pytest.mark.parametrize(
+    "lengths_by_update",
+    [
+        [[63], [64], [65], [127], [128], [129], [3], [0], [1]],
+        [
+            [63, 127, 64, 0], [64, 128, 65, 0], [65, 129, 128, 0],
+            [3, 1, 0, 0], [0, 0, 0, 0], [65, 0, 0, 0],
+        ],
+    ],
+)
+def test_graph_length_updates_keep_addresses_and_clear_stale_padding(
+    case, lengths_by_update
+):
+    make_decode_graph_case(case, len(lengths_by_update[0]))
+    context = case.graph_context
+    tensors = {
+        name: getattr(context, name)
+        for name in ("cu_seqlens_q", "seqused_q", "seqused_kv")
+    }
+    pointers = {name: tensor.data_ptr() for name, tensor in tensors.items()}
+    source = torch.empty(context.batch_size, dtype=torch.int32)
+    # Changing the request's page mapping must not require a new graph buffer.
+    table_pointer = case.table.data_ptr()
+    for update, lengths in enumerate(lengths_by_update):
+        source.copy_(torch.tensor(lengths, dtype=torch.int32))
+        case.table.fill_(update % 8)
+        case.runner.prepare_decode_graph(context, source)
+        for name, tensor in tensors.items():
+            assert getattr(context, name) is tensor
+            assert tensor.data_ptr() == pointers[name]
+        assert context.seqused_kv.data_ptr() != source.data_ptr()
+        assert context.seqused_q.tolist() == [int(n > 0) for n in lengths]
+        assert context.seqused_kv.tolist() == lengths
+        assert context.cu_seqlens_q.tolist() == list(range(len(lengths) + 1))
+        assert context.max_seqlen_kv == -1
+        graph_forward(case)
+        assert case.attention_op.call_args.kwargs["block_table"] is case.table
+        assert case.table.data_ptr() == table_pointer
+    # A recorder stub cannot validate numerical results of an NPU replay.
+    assert case.metadata_op.call_count == len(lengths_by_update)
+
+
+@pytest.mark.parametrize("mode", [ForwardMode.DECODE, ForwardMode.IDLE])
+def test_graph_all_padding_is_forwarded_with_zero_used_lengths(case, mode):
+    make_decode_graph_case(case)
+    case.batch.forward_mode = mode
+    case.batch._original_batch_size = 0
+    case.batch._original_num_tokens = 0
+    case.batch.global_num_token_non_padded_cpu = 0
+    case.runner.prepare_decode_graph(
+        case.graph_context, torch.zeros(4, dtype=torch.int32)
+    )
+    assert graph_forward(case).shape == (4, 1024)
+    kwargs = case.attention_op.call_args.kwargs
+    assert kwargs["cu_seqlens_q"].tolist() == [0, 1, 2, 3, 4]
+    assert kwargs["seqused_q"].tolist() == [0, 0, 0, 0]
+    assert kwargs["seqused_kv"].tolist() == [0, 0, 0, 0]
+
+
+def test_graph_metadata_producer_is_reissued_after_each_preparation(case):
+    make_decode_graph_case(case)
+    context = case.graph_context
+    producers = []
+    # Two warmups followed by capture: a warmup-produced schedule must never
+    # suppress the metadata producer from the actual captured forward.
+    for _phase in ("warmup1", "warmup2", "capture"):
+        case.runner.prepare_decode_graph(context, torch.tensor([64, 65, 128, 0]))
+        assert context.schedules == {}
+        for layer_id, window in ((0, -1), (1, 127), (2, -1), (3, 127)):
+            case.layer.layer_id = layer_id
+            case.layer.sliding_window_size = window
+            graph_forward(case)
+        calls = case.attention_op.call_args_list[-4:]
+        full, swa = (calls[i].kwargs["metadata"] for i in (0, 1))
+        assert full is calls[2].kwargs["metadata"]
+        assert swa is calls[3].kwargs["metadata"]
+        assert full is not swa
+        assert all(full is not old and swa is not old for old in producers)
+        producers.extend((full, swa))
+    assert case.metadata_op.call_count == 6
+    assert case.attention_op.call_count == 12
+
+
+def test_graph_bucket_contexts_and_eager_metadata_do_not_alias(case):
+    forward(case)
+    eager = case.attention_op.call_args.kwargs
+    make_decode_graph_case(case, 1)
+    first = case.graph_context
+    second = case.runner.create_decode_graph_context(4)
+    for name in ("cu_seqlens_q", "seqused_q", "seqused_kv"):
+        assert getattr(first, name).data_ptr() != getattr(second, name).data_ptr()
+        assert getattr(first, name).data_ptr() != eager[name].data_ptr()
+    case.runner.prepare_decode_graph(first, torch.tensor([65]))
+    graph_forward(case)
+    schedule = case.attention_op.call_args.kwargs["metadata"]
+    case.runner.prepare_decode_graph(second, torch.tensor([1, 2, 0, 0]))
+    graph_forward(case)
+    assert case.attention_op.call_args.kwargs["metadata"] is schedule
+    assert eager["seqused_kv"].tolist() == [128, 65]
+
+
+@pytest.mark.parametrize(
+    "mode,window,selected",
+    [
+        ("off", -1, False), ("off", 127, False), ("full", -1, True),
+        ("full", 127, False), ("all", -1, True), ("all", 127, True),
+    ],
+)
+def test_graph_honors_existing_experiment_selection(case, mode, window, selected):
+    case.runner = mod.CannDenseFlashAttention("cpu", mode=mode)
+    make_decode_graph_case(case, 1)
+    case.layer.sliding_window_size = window
+    if case.graph_context is not None:
+        case.runner.prepare_decode_graph(case.graph_context, torch.tensor([65]))
+    assert (graph_forward(case) is not None) is selected
+    assert case.attention_op.call_count == int(selected)
+    assert case.metadata_op.call_count == int(selected)
+
+
+def test_default_off_does_not_allocate_graph_context_or_discover(case, monkeypatch):
+    monkeypatch.delenv("SGLANG_NPU_DENSE_FLASH_ATTN_SINKS", raising=False)
+    case.discovery.reset_mock()
+    case.runner = mod.CannDenseFlashAttention("cpu")
+    assert case.runner.create_decode_graph_context(4) is None
+    case.discovery.assert_not_called()
+
+
+@pytest.mark.parametrize("batch_size", [0, -1, 2**31])
+def test_graph_rejects_invalid_physical_bucket_size(case, batch_size):
+    with pytest.raises(ValueError):
+        case.runner.create_decode_graph_context(batch_size)
+
+
+@pytest.mark.parametrize(
+    "lengths",
+    [
+        torch.ones(3, dtype=torch.int32), torch.ones(4, 1, dtype=torch.int32),
+        torch.ones(4, dtype=torch.float32), torch.ones(4, dtype=torch.bool),
+    ],
+)
+def test_graph_rejects_bad_static_length_contract(case, lengths):
+    make_decode_graph_case(case)
+    with pytest.raises((TypeError, ValueError)):
+        case.runner.prepare_decode_graph(case.graph_context, lengths)
+    case.metadata_op.assert_not_called()
+    case.attention_op.assert_not_called()
+
+
+def test_graph_prepare_rejects_length_buffer_on_another_device(case):
+    make_decode_graph_case(case)
+    with pytest.raises(ValueError):
+        case.runner.prepare_decode_graph(
+            case.graph_context, torch.empty(4, dtype=torch.int32, device="meta")
+        )
+
+
+@pytest.mark.parametrize("mismatch", ["query", "batch", "table"])
+def test_graph_physical_bucket_shape_mismatch_falls_back(case, mismatch):
+    make_decode_graph_case(case)
+    case.runner.prepare_decode_graph(case.graph_context, torch.tensor([1, 2, 3, 0]))
+    if mismatch == "query":
+        case.q = case.q[:3]
+    elif mismatch == "batch":
+        case.batch.batch_size = 3
+    else:
+        case.table = case.table[:3]
+    assert graph_forward(case) is None
+    case.metadata_op.assert_not_called()
+    case.attention_op.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("forward_mode", ForwardMode.EXTEND),
+        ("forward_mode", ForwardMode.TARGET_VERIFY),
+        ("spec_info", object()),
+        ("spec_algorithm", SimpleNamespace(is_none=lambda: False)),
+        ("_original_forward_mode", ForwardMode.TARGET_VERIFY),
+        ("custom_mask", object()), ("cross_attention_custom_mask", object()),
+        ("encoder_lens", [1]), ("attn_tp_sequence_sharded", True),
+        ("full_prefill_cuda_graph_capture", True),
+        ("is_draft_worker", True), ("is_extend_in_batch", True),
+    ],
+)
+def test_graph_unsupported_batches_do_not_invoke_native_ops(case, field, value):
+    make_decode_graph_case(case)
+    case.runner.prepare_decode_graph(case.graph_context, torch.tensor([1, 2, 3, 0]))
+    setattr(case.batch, field, value)
+    assert graph_forward(case) is None
+    case.metadata_op.assert_not_called()
+    case.attention_op.assert_not_called()
+
+
+@pytest.mark.parametrize("which", ["metadata", "attention"])
+def test_graph_native_errors_propagate_without_eager_retry(case, which):
+    make_decode_graph_case(case)
+    case.runner.prepare_decode_graph(case.graph_context, torch.tensor([1, 2, 3, 0]))
+    failure = RuntimeError("native graph operator failed")
+    getattr(case, f"{which}_op").side_effect = failure
+    with (
+        patch.object(case.runner, "forward", side_effect=AssertionError("eager retry")),
+        pytest.raises(RuntimeError) as error,
+    ):
+        graph_forward(case)
+    assert error.value is failure
+
+
+@pytest.mark.parametrize("guard", ["compile", "prefill"])
+def test_decode_graph_does_not_enter_compile_or_prefill_graph(case, monkeypatch, guard):
+    make_decode_graph_case(case)
+    if guard == "compile":
+        monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
+    else:
+        monkeypatch.setattr(mod, "is_in_prefill_graph_scope", lambda: True)
+    assert graph_forward(case) is None
+    case.metadata_op.assert_not_called()
+    case.attention_op.assert_not_called()
+
+
 @pytest.fixture
 def discovery_api(monkeypatch):
     mod.discover_dense_ops.cache_clear()
@@ -624,7 +935,17 @@ def backend_ast():
 
 def backend_method(name, namespace):
     """Exercise real orchestration without importing device-only backend workers."""
-    source, backend = backend_ast()
+    source = Path(mod.__file__).with_name("ascend_backend.py")
+    return isolated_class_method(source, "AscendAttnBackend", name, namespace)
+
+
+def isolated_class_method(source, class_name, name, namespace):
+    tree = ast.parse(source.read_text())
+    backend = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef) and node.name == class_name
+    )
     method = next(
         node
         for node in backend.body
@@ -643,6 +964,82 @@ def backend_method(name, namespace):
     return namespace[name]
 
 
+def npu_graph_runner_method(name, namespace):
+    source = (
+        Path(mod.__file__).parents[1]
+        / "graph_runner"
+        / "npu_cudagraph_backend.py"
+    )
+    return isolated_class_method(source, "NPUCudaGraphBackend", name, namespace)
+
+
+@pytest.mark.parametrize("batch_size,raw_bs", [(1, 1), (4, 4), (4, 3), (4, 0), (1, 0)])
+@pytest.mark.parametrize("selected", [False, True])
+def test_npu_replay_skips_host_rebinding_only_for_selected_dense_bucket(
+    batch_size, raw_bs, selected
+):
+    # Isolate optional imports inside replay(); no device backend is loaded.
+    draft_class = type("DraftRunner", (), {})
+    extend_class = type("DraftExtendRunner", (), {})
+    multi_layer = SimpleNamespace(
+        MultiLayerEagleDraftExtendCudaGraphRunner=type("MultiLayerRunner", (), {})
+    )
+    imports = {
+        "sglang.srt.speculative": SimpleNamespace(
+            multi_layer_eagle_draft_extend_cuda_graph_runner=multi_layer
+        ),
+        "sglang.srt.speculative.eagle_draft_cuda_graph_runner": SimpleNamespace(
+            EAGLEDraftCudaGraphRunner=draft_class
+        ),
+        "sglang.srt.speculative.eagle_draft_extend_cuda_graph_runner": SimpleNamespace(
+            EAGLEDraftExtendCudaGraphRunner=extend_class
+        ),
+    }
+    selector = Mock(return_value=selected)
+    attention = SimpleNamespace(
+        needs_cpu_seq_lens=True,
+        use_quant_flash_attn=False,
+        uses_cann_dense_decode_graph=selector,
+    )
+    graph = Mock()
+    runner = SimpleNamespace(
+        bs=batch_size,
+        attn_backend=attention,
+        model_runner=SimpleNamespace(model_config=SimpleNamespace(hf_config=object())),
+    )
+    state = SimpleNamespace(
+        _decode_runner=runner,
+        _graphs={batch_size: graph},
+        _outputs={batch_size: "captured output"},
+        _decode_update_lengths=Mock(return_value=[65] * batch_size),
+        get_update_attr_name=Mock(return_value="actual_seq_lengths_kv"),
+        replay_with_input_update=Mock(return_value="legacy output"),
+    )
+    batch = SimpleNamespace(batch_size=raw_bs, seq_lens_cpu=None)
+    replay = npu_graph_runner_method(
+        "replay",
+        dict(is_deepseek_dsa=lambda cfg: False, is_deepseek_v4=lambda cfg: False),
+    )
+    with patch.dict("sys.modules", imports):
+        output = replay(state, batch_size, batch)
+    selector.assert_called_once_with(batch_size)
+    if selected:
+        assert output == "captured output"
+        state._decode_update_lengths.assert_not_called()
+        state.replay_with_input_update.assert_not_called()
+        graph.replay.assert_called_once_with()
+    else:
+        assert output == "legacy output"
+        state._decode_update_lengths.assert_called_once_with(batch)
+        state.replay_with_input_update.assert_called_once_with(
+            batch_size,
+            seq_lens=[65] * batch_size,
+            attr_name="actual_seq_lengths_kv",
+            attr_type=[],
+        )
+        graph.replay.assert_not_called()
+
+
 @pytest.fixture
 def backend_case(case):
     swa_k, swa_v = torch.full_like(case.k, 2), torch.full_like(case.v, 3)
@@ -655,6 +1052,7 @@ def backend_case(case):
         extend_seq_lens=torch.tensor([8, 2], dtype=torch.int32),
         extend_seq_lens_cpu_int=torch.tensor([8, 2], dtype=torch.int32),
         swa_out_cache_loc=torch.arange(10),
+        cann_dense_decode=None,
     )
     case.batch.seq_lens = case.batch.seq_lens_cpu
     case.batch.out_cache_loc = torch.arange(10)
@@ -807,7 +1205,7 @@ def test_backend_without_sinks_keeps_existing_native_path(backend_case, stage):
     backend_case.native.assert_called_once()
 
 
-def test_backend_graph_decode_never_attempts_cann(backend_case):
+def test_backend_graph_decode_delegates_to_dedicated_graph_entry(backend_case):
     backend_case.backend.graph_mode = True
     result = run_backend(backend_case, "decode")
     assert result is backend_case.backend.forward_decode_graph.return_value
@@ -893,12 +1291,305 @@ def test_backend_initialization_disables_unsupported_configurations(
     case.discovery.assert_not_called()
 
 
-def test_ascend_graph_entry_does_not_call_dense_helper():
-    _, backend = backend_ast()
-    graph = next(
-        node
-        for node in backend.body
-        if isinstance(node, ast.FunctionDef) and node.name == "forward_decode_graph"
+@pytest.mark.parametrize(
+    "unsupported",
+    [None, "off", "model", "dtype", "page_size", "head_dim", "heads", "offload"],
+)
+def test_graph_eligibility_is_limited_to_supported_gpt_oss_configuration(unsupported):
+    hf_config = SimpleNamespace(model_type="gpt_oss", head_dim=64)
+    config = SimpleNamespace(
+        hf_config=hf_config,
+        get_num_attention_heads=lambda tp: 16,
+        get_num_kv_heads=lambda tp: 2,
     )
-    assert "CannDenseFlashAttention" not in ast.unparse(graph)
-    assert "cann_dense" not in ast.unparse(graph)
+    backend = SimpleNamespace(
+        cann_dense_sinks=SimpleNamespace(ops=(object(), object())),
+        model_dtype=torch.bfloat16,
+        page_size=64,
+        enable_sparsity_driven_kv_offload=False,
+    )
+    if unsupported == "off":
+        backend.cann_dense_sinks.ops = None
+    elif unsupported == "model":
+        hf_config.model_type = "qwen3"
+    elif unsupported == "dtype":
+        backend.model_dtype = torch.float32
+    elif unsupported == "page_size":
+        backend.page_size = 128
+    elif unsupported == "head_dim":
+        hf_config.head_dim = 128
+    elif unsupported == "heads":
+        config.get_num_attention_heads = lambda tp: 32
+    elif unsupported == "offload":
+        backend.enable_sparsity_driven_kv_offload = True
+    source, cls = backend_ast()
+    init = next(node for node in cls.body if getattr(node, "name", None) == "__init__")
+    assignment = next(
+        node
+        for node in ast.walk(init)
+        if isinstance(node, ast.Assign)
+        and any(
+            isinstance(target, ast.Attribute)
+            and target.attr == "use_cann_dense_decode_graph"
+            for target in node.targets
+        )
+    )
+    exec(
+        compile(ast.Module(body=[assignment], type_ignores=[]), str(source), "exec"),
+        dict(
+            self=backend, config=config, torch=torch,
+            get_parallel=lambda: SimpleNamespace(attn_tp_size=4),
+        ),
+    )
+    assert backend.use_cann_dense_decode_graph is (unsupported is None)
+
+
+@pytest.mark.parametrize("mode", ["off", "full", "all"])
+@pytest.mark.parametrize("swa", [False, True])
+def test_backend_graph_route_keeps_selected_pool_and_fallback(backend_case, mode, swa):
+    state, case = backend_case, backend_case.case
+    case.runner = mod.CannDenseFlashAttention("cpu", mode=mode)
+    state.backend.cann_dense_sinks = case.runner
+    state.backend.graph_mode = True
+    case.layer.layer_id = int(swa)
+    case.layer.sliding_window_size = 127 if swa else -1
+    context = case.runner.create_decode_graph_context(2)
+    state.backend.forward_metadata.cann_dense_decode = context
+    if context is not None:
+        case.runner.prepare_decode_graph(context, torch.tensor([128, 65]))
+    state.backend.forward_decode_graph = backend_method(
+        "forward_decode_graph", state.namespace
+    ).__get__(state.backend)
+    events = Mock()
+    events.attach_mock(state.pool.set_kv_buffer, "write")
+    events.attach_mock(case.metadata_op, "metadata")
+    events.attach_mock(case.attention_op, "cann")
+    events.attach_mock(state.old, "triton")
+    with patch.object(case.runner, "forward", side_effect=AssertionError("eager")):
+        assert run_backend(state, "decode").shape == (2, 1024)
+    state.pool.set_kv_buffer.assert_called_once()
+    assert events.mock_calls[0][0] == "write"
+    selected = mode == "all" or (mode == "full" and not swa)
+    if selected:
+        state.old.assert_not_called()
+        case.attention_op.assert_called_once()
+        call = case.attention_op.call_args
+        table = call.kwargs["block_table"]
+    else:
+        case.attention_op.assert_not_called()
+        state.old.assert_called_once()
+        call = state.old.call_args
+        table = call.args[4]
+    assert table is (state.swa_table if swa else case.table)
+    assert call.args[1].data_ptr() == (state.swa_k if swa else case.k).data_ptr()
+    assert call.args[2].data_ptr() == (state.swa_v if swa else case.v).data_ptr()
+
+
+@pytest.fixture
+def graph_metadata_case(case):
+    make_decode_graph_case(case)
+    case.batch.seq_lens = torch.tensor([65, 129, 0, 0], dtype=torch.int64)
+    case.batch.req_pool_indices = torch.tensor([1, 2, 9999, -9999])
+    case.batch.out_cache_loc = torch.tensor([10, 20, 9999, -9999])
+    request_pool = torch.full((3, 129), -777, dtype=torch.int64)
+    request_pool[:, [0, 64, 128]] = torch.tensor(
+        [[0, 64, 128], [64, 128, 192], [256, 320, 384]]
+    )
+    backend = SimpleNamespace(
+        use_cann_dense_decode_graph=True,
+        graph_mode=False,
+        is_hybrid_swa=True,
+        use_sliding_window_kv_pool=True,
+        needs_cpu_seq_lens=True,
+        page_size=64,
+        max_kv_len=129,
+        cann_dense_sinks=case.runner,
+        req_to_token=request_pool,
+        full_to_swa_index_mapping=torch.arange(512) + 64,
+        cuda_graph_swa_out_cache_loc=torch.full((4,), -1, dtype=torch.int64),
+        graph_metadata={
+            "block_tables": torch.full((4, 3), -1, dtype=torch.int32),
+            "block_tables_swa": torch.full((4, 3), -1, dtype=torch.int32),
+            "cann_dense_page_starts": torch.tensor([0, 64, 128]),
+        },
+        token_to_kv_pool=SimpleNamespace(
+            translate_loc_from_full_to_swa=Mock(side_effect=lambda locs: locs + 64)
+        ),
+        _create_forward_metadata=lambda: SimpleNamespace(
+            cann_dense_decode=None, swa_out_cache_loc=None
+        ),
+        _init_cuda_graph_metadata=Mock(),
+        _apply_cuda_graph_metadata=Mock(),
+    )
+    for name in (
+        "_can_capture_cann_dense_decode", "uses_cann_dense_decode_graph",
+        "_init_cann_dense_decode_graph_metadata", "init_forward_metadata_out_graph",
+        "init_forward_metadata_in_graph",
+    ):
+        setattr(backend, name, backend_method(name, dict(torch=torch)).__get__(backend))
+    backend.init_forward_metadata_out_graph(case.batch, in_capture=True)
+    case.graph_context = backend.forward_metadata.cann_dense_decode
+    return SimpleNamespace(case=case, backend=backend)
+
+
+@pytest.mark.parametrize("raw_bs", [4, 3, 0])
+def test_graph_outside_replay_binds_bucket_without_reading_raw_lengths(
+    graph_metadata_case, raw_bs
+):
+    state = graph_metadata_case
+    backend, case = state.backend, state.case
+    metadata = backend.forward_metadata
+    # The replay view has padded batch_size but still carries live write slots.
+    case.batch.out_cache_loc = torch.empty(raw_bs, dtype=torch.int64)
+    case.batch.seq_lens_cpu = None
+    if raw_bs == 0:
+        case.batch.forward_mode = ForwardMode.IDLE
+    with (
+        patch.object(torch.Tensor, "cpu", side_effect=AssertionError("D2H")),
+        patch.object(case.runner, "prepare_decode_graph") as prepare,
+    ):
+        backend.init_forward_metadata_out_graph(case.batch, in_capture=False)
+    assert backend.forward_metadata is metadata
+    assert backend.graph_mode is True
+    prepare.assert_not_called()
+    backend._init_cuda_graph_metadata.assert_not_called()
+    backend._apply_cuda_graph_metadata.assert_not_called()
+    case.metadata_op.assert_not_called()
+
+
+def test_graph_prologue_refreshes_page_mappings_and_masks_invalid_padding(
+    graph_metadata_case,
+):
+    state = graph_metadata_case
+    backend, case = state.backend, state.case
+    metadata = backend.forward_metadata
+    buffers = [
+        metadata.block_tables, metadata.block_tables_swa, metadata.swa_out_cache_loc,
+        case.graph_context.seqused_q, case.graph_context.seqused_kv,
+    ]
+    pointers = [tensor.data_ptr() for tensor in buffers]
+    updates = [
+        ([65, 129, 0, 0], [1, 2, 9999, -9999], [10, 20, 9999, -9999],
+         [[1, 2, 0], [4, 5, 6], [0, 0, 0], [0, 0, 0]],
+         [[2, 3, 0], [5, 6, 7], [0, 0, 0], [0, 0, 0]], [74, 84, 0, 0]),
+        ([64, 128, 0, 0], [2, 1, -9999, 9999], [30, 40, -9999, 9999],
+         [[4, 0, 0], [1, 2, 0], [0, 0, 0], [0, 0, 0]],
+         [[5, 0, 0], [2, 3, 0], [0, 0, 0], [0, 0, 0]], [94, 104, 0, 0]),
+        ([0, 0, 0, 0], [-9999, 9999, 9999, -9999], [9999, -9999, -9999, 9999],
+         [[0, 0, 0]] * 4, [[0, 0, 0]] * 4, [0, 0, 0, 0]),
+    ]
+    for lengths, requests, writes, full, swa, swa_writes in updates:
+        case.batch.seq_lens.copy_(torch.tensor(lengths))
+        case.batch.req_pool_indices.copy_(torch.tensor(requests))
+        case.batch.out_cache_loc.copy_(torch.tensor(writes))
+        with (
+            patch.object(torch.Tensor, "cpu", side_effect=AssertionError("D2H")),
+            patch.object(torch.Tensor, "item", side_effect=AssertionError("D2H")),
+            patch.object(torch.Tensor, "tolist", side_effect=AssertionError("D2H")),
+        ):
+            backend.init_forward_metadata_in_graph(case.batch)
+        current_buffers = [
+            metadata.block_tables, metadata.block_tables_swa,
+            metadata.swa_out_cache_loc, case.graph_context.seqused_q,
+            case.graph_context.seqused_kv,
+        ]
+        assert [tensor.data_ptr() for tensor in current_buffers] == pointers
+        assert metadata.seq_lens is case.graph_context.seqused_kv
+        assert metadata.seq_lens.tolist() == lengths
+        assert metadata.block_tables.tolist() == full
+        assert metadata.block_tables_swa.tolist() == swa
+        assert metadata.swa_out_cache_loc.tolist() == swa_writes
+    backend._apply_cuda_graph_metadata.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("forward_mode", ForwardMode.TARGET_VERIFY),
+        ("forward_mode", ForwardMode.EXTEND),
+        ("spec_info", object()),
+        ("spec_algorithm", SimpleNamespace(is_none=lambda: False)),
+        ("_original_forward_mode", ForwardMode.TARGET_VERIFY),
+        ("is_extend_in_batch", True),
+        ("full_prefill_cuda_graph_capture", True),
+    ],
+)
+def test_backend_graph_qualification_rejects_nonordinary_batches(
+    graph_metadata_case, field, value
+):
+    state = graph_metadata_case
+    setattr(state.case.batch, field, value)
+    assert not state.backend._can_capture_cann_dense_decode(state.case.batch)
+
+
+def test_npu_warmups_and_capture_each_record_fresh_metadata_producers(
+    graph_metadata_case,
+):
+    state = graph_metadata_case
+    case, attention = state.case, state.backend
+    capture_active = False
+    producer_phases = []
+    create_metadata = case.metadata_op.side_effect
+
+    def metadata(*args, **kwargs):
+        producer_phases.append(capture_active)
+        return create_metadata(*args, **kwargs)
+
+    case.metadata_op.side_effect = metadata
+    shared_source = (
+        Path(mod.__file__).parents[3]
+        / "model_executor" / "runner" / "decode_cuda_graph_runner.py"
+    )
+    shared_prep = isolated_class_method(
+        shared_source, "DecodeCudaGraphRunner", "_run_in_graph_metadata_prep", {}
+    )
+    shared_runner = SimpleNamespace(
+        _metadata_prep_fork_resolved=True,
+        _metadata_prep_fork=None,
+        _record_in_graph_metadata_prep_done=Mock(),
+    )
+
+    def forward_fn():
+        shared_prep(shared_runner, attention, case.batch)
+        for layer_id, window in ((0, -1), (1, 127), (2, -1), (3, 127)):
+            case.layer.layer_id = layer_id
+            case.layer.sliding_window_size = window
+            output = graph_forward(case)
+        return output
+
+    class CaptureScope:
+        def __enter__(self):
+            nonlocal capture_active
+            capture_active = True
+
+        def __exit__(self, *exc):
+            nonlocal capture_active
+            capture_active = False
+
+    graph = Mock()
+    fake_npu = SimpleNamespace(
+        NPUGraph=Mock(return_value=graph),
+        graph=Mock(side_effect=lambda *args, **kwargs: CaptureScope()),
+    )
+    backend = SimpleNamespace(
+        _device_module=SimpleNamespace(synchronize=Mock()),
+        _tp_group=SimpleNamespace(barrier=Mock()),
+        _memory_saver_adapter=None,
+        _pool=object(),
+        _capture_stream=object(),
+        _graphs={},
+        _outputs={},
+    )
+    capture = npu_graph_runner_method(
+        "_capture_one", dict(torch=SimpleNamespace(npu=fake_npu))
+    )
+    with patch.dict("sys.modules", {"torch_npu": SimpleNamespace()}):
+        capture(backend, "bs4", forward_fn)
+    assert producer_phases == [False, False, False, False, True, True]
+    assert case.metadata_op.call_count == 6
+    assert case.attention_op.call_count == 12
+    assert shared_runner._record_in_graph_metadata_prep_done.call_count == 3
+    assert backend._graphs["bs4"] is graph
+    assert backend._outputs["bs4"].shape == (4, 1024)
+    assert backend._device_module.synchronize.call_count == 2
+    assert backend._tp_group.barrier.call_count == 2

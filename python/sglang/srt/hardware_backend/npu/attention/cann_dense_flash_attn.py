@@ -1,4 +1,4 @@
-"""Opt-in eager dense sink attention; graph and unsupported inputs stay upstream.
+"""Opt-in dense sink attention for eager and ordinary decode graphs.
 
 SGLANG_NPU_DENSE_FLASH_ATTN_SINKS=off/full/all selects the experiment.
 This adapter never changes the public attention_sinks auto implementation.
@@ -7,6 +7,7 @@ This adapter never changes the public attention_sinks auto implementation.
 import importlib
 import logging
 import os
+from dataclasses import dataclass, field
 from functools import lru_cache
 from itertools import accumulate
 
@@ -57,6 +58,19 @@ def _host_lengths(value):
     ):
         return None
     return tuple(value)
+
+
+@dataclass
+class DenseFlashDecodeGraphContext:
+    """One capture bucket's fixed length buffers and captured schedules."""
+
+    batch_size: int
+    cu_seqlens_q: torch.Tensor
+    seqused_q: torch.Tensor
+    seqused_kv: torch.Tensor
+    max_seqlen_q: int = 1
+    max_seqlen_kv: int = -1
+    schedules: dict = field(default_factory=dict)
 
 
 class CannDenseFlashAttention:
@@ -288,3 +302,222 @@ class CannDenseFlashAttention:
             )
             self._reported.add(route)
         return output.view(-1, heads * 64)
+
+    def create_decode_graph_context(self, bs):
+        """Allocate physical one-Q-per-request lengths before graph capture."""
+        if self.ops is None:
+            return None
+        if not isinstance(bs, int) or not 0 < bs < 2**31:
+            raise ValueError(
+                "Dense FlashAttn decode graph requires 0 < batch_size < 2**31"
+            )
+        return DenseFlashDecodeGraphContext(
+            batch_size=bs,
+            cu_seqlens_q=torch.arange(bs + 1, dtype=torch.int32, device=self.device),
+            seqused_q=torch.zeros(bs, dtype=torch.int32, device=self.device),
+            seqused_kv=torch.zeros(bs, dtype=torch.int32, device=self.device),
+        )
+
+    def prepare_decode_graph(self, context, seq_lens):
+        """Capture device length updates before each warmup/model capture.
+
+        The caller supplies the fixed registry input, including padding rows.
+        Replay runs these captured copies and the captured metadata producers;
+        it does not re-enter Python or replace any of these buffers.
+        """
+        if (
+            seq_lens.ndim != 1
+            or seq_lens.shape[0] != context.batch_size
+            or seq_lens.dtype not in (torch.int32, torch.int64)
+            or seq_lens.device != self.device
+        ):
+            raise ValueError(
+                "Dense FlashAttn decode graph requires fixed integer sequence lengths"
+            )
+        active = seq_lens > 0
+        context.seqused_q.copy_(active)
+        context.seqused_kv.copy_(torch.where(active, seq_lens, 0))
+        # Never let warmup results hide metadata producers from actual capture.
+        # Their outputs are shared across compatible layers within one forward.
+        context.schedules.clear()
+
+    def forward_decode_graph(
+        self,
+        q,
+        k_cache,
+        v_cache,
+        *,
+        sinks,
+        block_tables,
+        layer,
+        forward_batch,
+        context,
+        page_size,
+        special=False,
+    ):
+        """Run the preselected ordinary decode graph route, or retain upstream.
+
+        Backend capture eligibility excludes draft/speculation and owns fixed
+        Full/SWA page tables with capacity for the configured context length.
+        This entry checks static contracts only: neither routing nor scheduling
+        reads tensor values on the host. Physical Q rows include all padding.
+        """
+        batch = forward_batch
+        if (
+            self.ops is None
+            or context is None
+            or sinks is None
+            or special
+            or torch.compiler.is_compiling()
+            or is_in_prefill_graph_scope()
+            or getattr(batch, "full_prefill_cuda_graph_capture", False)
+            or getattr(batch.forward_mode, "name", None) not in ("DECODE", "IDLE")
+            or getattr(batch, "spec_info", None) is not None
+            or getattr(batch, "is_draft_worker", False)
+            or getattr(batch, "is_extend_in_batch", False)
+            or getattr(batch, "attn_tp_sequence_sharded", False)
+            or getattr(layer, "is_cross_attention", False)
+            or getattr(layer, "logit_cap", 0) != 0
+            or getattr(layer, "pos_encoding_mode", "NONE") != "NONE"
+            or getattr(layer, "window_anchor_at_start", False)
+            or getattr(layer, "use_irope", False)
+            or getattr(getattr(layer, "attn_type", None), "name", "DECODER")
+            != "DECODER"
+            or any(
+                getattr(batch, name, None) is not None
+                for name in (
+                    "custom_mask", "cross_attention_custom_mask", "encoder_lens"
+                )
+            )
+        ):
+            return None
+        spec = getattr(batch, "spec_algorithm", None)
+        if spec is not None and not spec.is_none():
+            return None
+        original_mode = getattr(batch, "_original_forward_mode", None)
+        if original_mode is not None and original_mode != batch.forward_mode:
+            return None
+        heads, kv_heads = layer.tp_q_head_num, layer.tp_k_head_num
+        window = layer.sliding_window_size
+        window = -1 if window is None else window
+        if window < -1 or (window != -1 and self.mode != "all"):
+            return None
+        if (
+            page_size != 64
+            or layer.qk_head_dim != 64
+            or layer.v_head_dim != 64
+            or layer.tp_v_head_num != kv_heads
+            or (heads, kv_heads) not in ((16, 2), (64, 8))
+            or context.batch_size != batch.batch_size
+            or context.max_seqlen_q != 1
+            or context.max_seqlen_kv != -1
+            or block_tables is None
+            or block_tables.dtype != torch.int32
+            or block_tables.ndim != 2
+            or not block_tables.is_contiguous()
+            or block_tables.shape[0] != context.batch_size
+            or block_tables.shape[1] == 0
+            or sinks.shape != (heads,)
+            or not sinks.is_floating_point()
+            or sinks.device != q.device
+            or q.device != self.device
+            or block_tables.device != q.device
+            or any(
+                not _is_npu_tensor(t)
+                or t.dtype != torch.bfloat16
+                or not t.is_contiguous()
+                or t.device != q.device
+                for t in (q, k_cache, v_cache)
+            )
+            or q.ndim not in (2, 3)
+            or q.shape[0] != context.batch_size
+            or q.shape[1:] not in ((heads * 64,), (heads, 64))
+            or any(
+                t.dtype != torch.int32
+                or t.device != q.device
+                or t.shape != (size,)
+                or not t.is_contiguous()
+                for t, size in (
+                    (context.cu_seqlens_q, context.batch_size + 1),
+                    (context.seqused_q, context.batch_size),
+                    (context.seqused_kv, context.batch_size),
+                )
+            )
+        ):
+            return None
+        # Only views of the selected physical pool; never repack the KV cache.
+        for cache in (k_cache, v_cache):
+            if not (
+                (
+                    cache.ndim == 3
+                    and cache.shape[1:] == (kv_heads, 64)
+                    and cache.shape[0] % page_size == 0
+                )
+                or (
+                    cache.ndim == 4
+                    and cache.shape[1:] == (page_size, kv_heads, 64)
+                )
+            ):
+                return None
+        if k_cache.shape != v_cache.shape or k_cache.numel() == 0:
+            return None
+        mode, left, right = (3, -1, -1) if window == -1 else (4, window, 0)
+        common = dict(
+            cu_seqlens_q=context.cu_seqlens_q,
+            cu_seqlens_kv=None,
+            seqused_q=context.seqused_q,
+            seqused_kv=context.seqused_kv,
+            max_seqlen_q=context.max_seqlen_q,
+            max_seqlen_kv=context.max_seqlen_kv,
+            mask_mode=mode,
+            win_left=left,
+            win_right=right,
+            layout_q="TND",
+            layout_kv="PA_BBND",
+            layout_out="TND",
+        )
+        # Batch/device belong to this context. Layer/cache addresses and sinks
+        # do not affect scheduling; Full and each SWA window need separate keys.
+        key = (
+            heads,
+            kv_heads,
+            64,
+            64,
+            page_size,
+            mode,
+            left,
+            right,
+            common["layout_q"],
+            common["layout_kv"],
+            common["layout_out"],
+            context.max_seqlen_q,
+            context.max_seqlen_kv,
+        )
+        metadata_op, attention_op = self.ops
+        if key not in context.schedules:
+            # The wrapper owns opaque output capacity, which depends on B and
+            # geometry rather than live lengths. Capture retains this storage.
+            context.schedules[key] = metadata_op(
+                heads,
+                kv_heads,
+                64,
+                head_dim_v=64,
+                batch_size=context.batch_size,
+                is_grad_enabled=False,
+                **common,
+            )
+        output, _ = attention_op(
+            q.view(context.batch_size, heads, 64),
+            k_cache.view(-1, page_size, kv_heads, 64),
+            v_cache.view(-1, page_size, kv_heads, 64),
+            block_table=block_tables,
+            # Capture this conversion so replay observes in-place sink updates.
+            # Replacing model parameter storage requires graph recapture.
+            sinks=sinks.to(dtype=torch.float32).contiguous(),
+            attn_mask=self.mask,
+            metadata=context.schedules[key],
+            softmax_scale=layer.scaling,
+            return_softmax_lse=False,
+            **common,
+        )
+        return output.view(context.batch_size, heads * 64)
