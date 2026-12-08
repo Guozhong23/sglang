@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, List, Optional
 
 import torch
 import torch_npu
+from sgl_kernel_npu.operators import attention as npu_attention
 from sgl_kernel_npu.operators.attention import (
     attention_sinks,
     attention_sinks_prefill,
@@ -67,6 +68,9 @@ from sglang.srt.mem_cache.memory_pool import KVWriteLoc, window_write_locs
 from sglang.srt.mem_cache.swa_memory_pool import SWAKVPool
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_mode import ForwardMode
+from sglang.srt.model_executor.runner_utils.prefill_graph import (
+    is_in_prefill_graph_scope,
+)
 from sglang.srt.runtime_context import (
     get_flags,
     get_parallel,
@@ -156,6 +160,11 @@ class ForwardMetadata:
     uniform_query_len: Optional[int] = None
     # Flash attention scheduling plan.
     fa_metadata: Optional[torch.Tensor] = None
+    # Per-forward dense schedules and their shared INT32 length inputs. Full,
+    # SWA and different head geometries require separate scheduling plans.
+    dense_flash_attn_metadata: dict[tuple, tuple[dict, torch.Tensor]] = field(
+        default_factory=dict
+    )
     # Q-scale layout shared by the scheduling plan and query quantization.
     fa_layout_q_descale: str = "TND"
 
@@ -600,6 +609,141 @@ class AscendAttnBackend(AttentionBackend):
             self.dllm_block_size = self.dllm_config.block_size
 
         self.attn_cp_size = get_parallel().attn_cp_size
+        supports_dense_flash_attn = getattr(
+            npu_attention, "supports_dense_flash_attn_sinks", None
+        )
+        # Older wheels keep the existing Triton path. Do not hide load/ABI errors
+        # from a wheel that declares support for the optional CANN operators.
+        self.use_dense_flash_attn = (
+            not self.use_fia
+            and not self.use_mla
+            and not self.use_quant_flash_attn
+            and not self.is_draft_worker
+            and model_runner.spec_algorithm.is_none()
+            and not self.is_dllm_model
+            and not self.enable_torch_compile
+            and self.attn_cp_size == self.dcp_size == 1
+            and supports_dense_flash_attn is not None
+            and supports_dense_flash_attn()
+        )
+        if self.use_dense_flash_attn:
+            self.dense_flash_attn_mask = self.fia_mask.to(torch.int8)
+            logger.info("CANN dense FlashAttn enabled for supported sink attention")
+
+    def _forward_dense_flash_attn(
+        self, q, k_cache, v_cache, sinks, block_tables, layer, forward_batch
+    ):
+        """Optional replacement at the existing Triton sink-attention call sites."""
+        if not self.use_dense_flash_attn or sinks is None:
+            return None
+        # Keep nonordinary attention and shapes outside CANN's paged ABI on
+        # their existing path; no model-name or TP-head-count allowlist.
+        mode = forward_batch.forward_mode
+        if (
+            mode not in (
+                ForwardMode.EXTEND,
+                ForwardMode.MIXED,
+                ForwardMode.DECODE,
+                ForwardMode.IDLE,
+            )
+            or forward_batch.spec_info is not None
+            or is_in_prefill_graph_scope()
+            or forward_batch.full_prefill_cuda_graph_capture
+            or q.dtype not in (torch.float16, torch.bfloat16)
+            or k_cache.dtype != q.dtype
+            or v_cache.dtype != q.dtype
+            or (layer.qk_head_dim, layer.v_head_dim)
+            not in ((64, 64), (72, 72), (128, 128), (256, 256), (192, 128))
+            or not (16 <= self.page_size <= 1024 and self.page_size % 16 == 0)
+        ):
+            return None
+        metadata = self.forward_metadata
+        kv_lens = metadata.seq_lens
+        if not 0 < kv_lens.shape[0] < 65536 or block_tables.shape[0] != kv_lens.shape[0]:
+            return None
+        if mode.is_decode_or_idle():
+            # One physical Q per request, including graph padding. The existing
+            # graph metadata updater refreshes seq_lens and page tables in place.
+            if q.shape[0] != kv_lens.shape[0]:
+                return None
+            max_q = 1
+        else:
+            query_lens = forward_batch.extend_seq_lens_cpu
+            if query_lens is None or q.shape[0] != sum(query_lens):
+                return None
+            if metadata.extend_seq_lens.shape != kv_lens.shape:
+                return None
+            max_q = max(query_lens)
+        # RadixAttention stores the left span, e.g. 127 for a 128-token window.
+        window = layer.sliding_window_size
+        window = -1 if window is None else window
+        # Lengths are fixed within this ForwardMetadata and Q family. Layer ID,
+        # physical KV pages, scale and sink values are not scheduling inputs.
+        # Layouts/max_seqlen_kv are constant below; mask/right span follow window.
+        schedule_key = (
+            mode.is_decode_or_idle(),
+            q.device,
+            kv_lens.shape[0],
+            q.shape[0],
+            layer.tp_q_head_num,
+            layer.tp_k_head_num,
+            layer.qk_head_dim,
+            layer.v_head_dim,
+            max_q,
+            window,
+        )
+        cached = metadata.dense_flash_attn_metadata.get(schedule_key)
+        if cached is None:
+            kv_lens = kv_lens.int()
+            if mode.is_decode_or_idle():
+                cu_q = torch.arange(
+                    kv_lens.shape[0] + 1, device=q.device, dtype=torch.int32
+                )
+                used_q = (kv_lens > 0).int()
+            else:
+                used_q = metadata.extend_seq_lens.int()
+                cu_q = torch.cat(
+                    (used_q.new_zeros(1), torch.cumsum(used_q, 0, dtype=torch.int32))
+                )
+            common = dict(
+                cu_seqlens_q=cu_q,
+                cu_seqlens_kv=None,
+                seqused_q=used_q,
+                seqused_kv=kv_lens,
+                max_seqlen_q=max_q,
+                max_seqlen_kv=-1,
+                mask_mode=3 if window == -1 else 4,
+                win_left=window,
+                win_right=-1 if window == -1 else 0,
+                layout_q="TND",
+                layout_kv="PA_BBND",
+                layout_out="TND",
+            )
+            schedule = npu_attention.flash_attn_metadata(
+                layer.tp_q_head_num,
+                layer.tp_k_head_num,
+                layer.qk_head_dim,
+                head_dim_v=layer.v_head_dim,
+                batch_size=kv_lens.shape[0],
+                is_grad_enabled=False,
+                **common,
+            )
+            metadata.dense_flash_attn_metadata[schedule_key] = (common, schedule)
+        else:
+            common, schedule = cached
+        output, _ = npu_attention.flash_attn(
+            q.reshape(-1, layer.tp_q_head_num, layer.qk_head_dim).contiguous(),
+            k_cache.view(-1, self.page_size, layer.tp_k_head_num, layer.qk_head_dim),
+            v_cache.view(-1, self.page_size, layer.tp_v_head_num, layer.v_head_dim),
+            block_table=block_tables,
+            sinks=sinks.to(torch.float32).contiguous(),
+            attn_mask=self.dense_flash_attn_mask,
+            metadata=schedule,
+            softmax_scale=layer.scaling,
+            return_softmax_lse=False,
+            **common,
+        )
+        return output.view(-1, layer.tp_q_head_num * layer.v_head_dim)
 
     def _is_swa_layer(self, layer: RadixAttention) -> bool:
         return (
@@ -702,6 +846,13 @@ class AscendAttnBackend(AttentionBackend):
             origin_out_cache_loc=getattr(forward_batch, "origin_out_cache_loc", None),
             max_seq_len_host=getattr(forward_batch, "max_seq_len_host", None),
         )
+
+    def init_forward_metadata_in_graph(self, forward_batch: ForwardBatch) -> None:
+        if self.use_dense_flash_attn:
+            # run_once calls this for every warmup AND actual capture. Record
+            # fresh producers in each graph; replay reruns those device ops on
+            # the updated lengths, without relying on a Python cache refresh.
+            self.forward_metadata.dense_flash_attn_metadata.clear()
 
     def init_forward_metadata(self, forward_batch: ForwardBatch):
         """Init the metadata for a forward pass."""
@@ -2746,6 +2897,11 @@ class AscendAttnBackend(AttentionBackend):
                         )
 
                 else:
+                    dense_out = self._forward_dense_flash_attn(
+                        q, k_cache, v_cache, sinks, block_tables, layer, forward_batch
+                    )
+                    if dense_out is not None:
+                        return dense_out
                     attn_out = attention_sinks_prefill(
                         q,
                         k_cache,
@@ -4161,6 +4317,11 @@ class AscendAttnBackend(AttentionBackend):
             else:
                 k_cache = self.token_to_kv_pool.get_key_buffer(layer.layer_id)
                 v_cache = self.token_to_kv_pool.get_value_buffer(layer.layer_id)
+                dense_out = self._forward_dense_flash_attn(
+                    q, k_cache, v_cache, sinks, block_tables, layer, forward_batch
+                )
+                if dense_out is not None:
+                    return dense_out
                 attn_out = attention_sinks(
                     q,
                     k_cache,
@@ -4565,6 +4726,11 @@ class AscendAttnBackend(AttentionBackend):
                     )
                     attn_out = attn_out.view(-1, layer.tp_q_head_num * layer.v_head_dim)
                 else:
+                    dense_out = self._forward_dense_flash_attn(
+                        q, k_cache, v_cache, sinks, block_tables, layer, forward_batch
+                    )
+                    if dense_out is not None:
+                        return dense_out
                     attn_out = attention_sinks(
                         q,
                         k_cache,
